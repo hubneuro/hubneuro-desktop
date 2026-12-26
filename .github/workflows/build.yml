@@ -1,0 +1,271 @@
+name: Build and Verify
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  privacy:
+    name: Privacy Scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Check bundled skills and sources for private data
+        run: ./scripts/check-skills-privacy.sh --public
+      - name: Scan repository for leaked secrets with gitleaks
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz" -o /tmp/gitleaks.tar.gz
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  /tmp/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
+          /tmp/gitleaks detect --no-git --source . --redact
+          rm -f /tmp/gitleaks /tmp/gitleaks.tar.gz
+
+  linux:
+    name: Linux (x86_64)
+    runs-on: ubuntu-latest
+    needs: privacy
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install Linux GUI build dependencies for GPUI
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            build-essential \
+            libdbus-1-dev \
+            libxcb1-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxcb-xkb-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libfontconfig1-dev \
+            libfreetype-dev \
+            libvulkan-dev \
+            libegl1-mesa-dev
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Run workspace tests
+        run: cargo test --workspace --locked
+      - name: Audit FOSS licenses and generate CycloneDX SBOM
+        env:
+          SOURCE_DATE_EPOCH: "0"
+        run: |
+          ./scripts/generate-sbom.sh --check
+          ./scripts/generate-sbom.sh --out sbom-cyclonedx.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: sbom-cyclonedx
+          path: sbom-cyclonedx.json
+          if-no-files-found: error
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Free disk space before release LTO build
+        run: |
+          rm -rf target/debug
+          df -h
+      - name: Build release binaries
+        run: cargo build --release --locked -p hubneuro-app -p hubneuro-cli
+      - name: Smoke test CLI skills
+        run: ./target/release/hub skills
+      - name: Package Linux portable binaries
+        run: |
+          mkdir -p dist
+          cp target/release/hubneuro-app target/release/hub dist/
+          tar -C dist -czf hubneuro-desktop-linux-x64.tar.gz hubneuro-app hub
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: hubneuro-desktop-linux-x64
+          path: hubneuro-desktop-linux-x64.tar.gz
+          if-no-files-found: error
+
+  windows:
+    name: Windows (MSVC x64)
+    runs-on: windows-latest
+    needs: privacy
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Run workspace tests
+        run: cargo test --workspace --locked
+      - name: Build release binaries (portable)
+        run: cargo build --release --locked -p hubneuro-app -p hubneuro-cli
+      - name: Measure Windows binary sizes
+        shell: pwsh
+        run: |
+          $appBytes = (Get-Item target/release/hubneuro-app.exe).Length
+          $cliBytes = (Get-Item target/release/hub.exe).Length
+          $appMb = [math]::Round($appBytes / 1MB, 2)
+          $cliMb = [math]::Round($cliBytes / 1MB, 2)
+          Write-Host "hubneuro-app.exe: $appMb MB ($appBytes bytes)"
+          Write-Host "hub.exe: $cliMb MB ($cliBytes bytes)"
+          @(
+            "### Windows Binary Sizes"
+            "| Binary | Size (MB) | Size (bytes) |"
+            "| --- | ---: | ---: |"
+            "| hubneuro-app.exe | $appMb | $appBytes |"
+            "| hub.exe | $cliMb | $cliBytes |"
+          ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          if ($appBytes -gt 40MB) {
+            $msg = "hubneuro-app.exe is $appMb MB, which exceeds the 40 MB soft threshold."
+            Write-Host "::warning::$msg"
+            "> Warning: $msg" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          }
+      - name: Smoke test CLI skills
+        shell: pwsh
+        run: |
+          [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+          ./target/release/hub.exe skills
+      - name: Smoke test CLI doctor --json
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+          $doctorDir = Join-Path $env:RUNNER_TEMP "hubneuro-ci-doctor"
+          New-Item -ItemType Directory -Force -Path $doctorDir | Out-Null
+          $doctorDb = Join-Path $doctorDir "state.db"
+          $doctorOut = (& ./target/release/hub.exe doctor --json --db-path $doctorDb 2>&1 | Out-String)
+          $exitCode = $LASTEXITCODE
+          if ($exitCode -notin @(0, 1)) {
+            throw "hub.exe doctor --json exited unexpectedly with code $exitCode`n$doctorOut"
+          }
+          if ($doctorOut -match "hub_sk_[0-9a-fA-F]{12,}") {
+            throw "Secret-like hub_sk_ token detected in hub.exe doctor --json output"
+          }
+          $parsed = $doctorOut | ConvertFrom-Json
+          if (-not ($parsed.PSObject.Properties.Name -contains "checks") -or -not ($parsed.checks -is [System.Array])) {
+            throw "hub.exe doctor --json missing checks array`n$doctorOut"
+          }
+          if (-not ($parsed.PSObject.Properties.Name -contains "schema_version") -or $parsed.schema_version -lt 1) {
+            throw "hub.exe doctor --json invalid schema_version`n$doctorOut"
+          }
+          Write-Host "doctor --json ok (exit=$exitCode, checks=$($parsed.checks.Count))"
+      - name: Package Windows portable binaries
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target/release/hubneuro-app.exe dist/
+          Copy-Item target/release/hub.exe dist/
+          Compress-Archive -Path dist/* -DestinationPath hubneuro-desktop-windows-x64.zip -Force
+      - name: Build Windows Inno Setup installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $isccCmd = Get-Command iscc.exe -ErrorAction SilentlyContinue
+          if ($null -ne $isccCmd) {
+            $isccPath = $isccCmd.Source
+          } elseif (Test-Path -LiteralPath "C:\Program Files (x86)\Inno Setup 6\ISCC.exe") {
+            $isccPath = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          } else {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) {
+              throw "Failed to install Inno Setup via Chocolatey (exit $LASTEXITCODE)"
+            }
+            $isccCmd = Get-Command iscc.exe -ErrorAction SilentlyContinue
+            if ($null -ne $isccCmd) {
+              $isccPath = $isccCmd.Source
+            } elseif (Test-Path -LiteralPath "C:\Program Files (x86)\Inno Setup 6\ISCC.exe") {
+              $isccPath = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            } else {
+              throw "ISCC.exe not found after installing Inno Setup"
+            }
+          }
+          $cargoToml = Get-Content -LiteralPath "Cargo.toml" -Raw -Encoding UTF8
+          $wsMatch = [regex]::Match($cargoToml, '(?ms)^\[workspace\.package\]\s*(.*?)(?=^\[|\z)')
+          if (-not $wsMatch.Success) {
+            throw "Could not locate [workspace.package] section in Cargo.toml"
+          }
+          $verMatch = [regex]::Match($wsMatch.Groups[1].Value, '(?m)^\s*version\s*=\s*"([^"]+)"')
+          if (-not $verMatch.Success) {
+            throw "Could not extract version from [workspace.package] in Cargo.toml"
+          }
+          $appVersion = $verMatch.Groups[1].Value
+          $sourceDir = (Resolve-Path -LiteralPath "dist").Path
+          $installerOutDir = Join-Path (Get-Location).Path "dist-installer"
+          New-Item -ItemType Directory -Force -Path $installerOutDir | Out-Null
+          & $isccPath "/DAppVersion=$appVersion" "/DSourceDir=$sourceDir" "/DOutputDir=$installerOutDir" "packaging/windows/hubneuro-desktop.iss"
+          if ($LASTEXITCODE -ne 0) {
+            throw "ISCC failed with exit code $LASTEXITCODE"
+          }
+          $setupExe = Get-ChildItem -LiteralPath $installerOutDir -Filter "HubNeuro-Desktop-*-setup-x64.exe" | Select-Object -First 1
+          if ($null -eq $setupExe) {
+            throw "Expected Setup .exe not found in $installerOutDir"
+          }
+          Write-Host "Built installer: $($setupExe.FullName) ($($setupExe.Length) bytes)"
+      - name: Generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $zipPath = (Resolve-Path -LiteralPath "hubneuro-desktop-windows-x64.zip").Path
+          $setupItem = Get-ChildItem -LiteralPath "dist-installer" -Filter "HubNeuro-Desktop-*-setup-x64.exe" | Select-Object -First 1
+          if ($null -eq $setupItem) {
+            throw "Expected Setup .exe not found in dist-installer/"
+          }
+          $lines = foreach ($file in @($zipPath, $setupItem.FullName)) {
+            $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
+            $name = [System.IO.Path]::GetFileName($file)
+            "$hash  $name"
+          }
+          $sumsPath = Join-Path (Get-Location).Path "SHA256SUMS.txt"
+          [System.IO.File]::WriteAllText($sumsPath, (($lines -join "`n") + "`n"), [System.Text.UTF8Encoding]::new($false))
+          Get-Content -LiteralPath $sumsPath
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: hubneuro-desktop-windows-x64
+          path: hubneuro-desktop-windows-x64.zip
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: hubneuro-desktop-windows-setup
+          path: dist-installer/HubNeuro-Desktop-*-setup-x64.exe
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows-sha256sums
+          path: SHA256SUMS.txt
+          if-no-files-found: error
+
+  macos:
+    name: macOS (arm64)
+    runs-on: macos-latest
+    needs: privacy
+    # Save private-repo Actions minutes (macOS bills 10x); run on tags or manually.
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Run headless crate tests
+        run: cargo test --locked -p hubneuro-core -p hubneuro-skills -p hubneuro-cli
+      - name: Build release binaries
+        run: cargo build --release --locked -p hubneuro-app -p hubneuro-cli
+      - name: Smoke test CLI skills
+        run: ./target/release/hub skills
+      - name: Package macOS portable binaries
+        run: |
+          mkdir -p dist
+          cp target/release/hubneuro-app target/release/hub dist/
+          tar -C dist -czf hubneuro-desktop-macos-arm64.tar.gz hubneuro-app hub
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: hubneuro-desktop-macos-arm64
+          path: hubneuro-desktop-macos-arm64.tar.gz
+          if-no-files-found: error

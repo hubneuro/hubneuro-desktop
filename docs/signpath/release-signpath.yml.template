@@ -1,0 +1,165 @@
+# Reference template for SignPath Foundation release signing.
+# Do NOT enable in .github/workflows/ until:
+#   1. The public repository and SignPath Foundation project are approved.
+#   2. The pinned 40-character commit SHAs (resolved 2026-12-26 via git ls-remote)
+#      are re-verified (see docs/signpath/README.md).
+#   3. SIGNPATH_API_TOKEN (secret) and SIGNPATH_ORGANIZATION_ID (variable)
+#      are configured in the protected `release` GitHub Environment.
+
+name: Windows Signed Release (SignPath)
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  privacy:
+    name: Privacy Scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check bundled skills and sources for private data
+        run: ./scripts/check-skills-privacy.sh --public
+      - name: Scan repository history for leaked secrets with gitleaks
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz" -o /tmp/gitleaks.tar.gz
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  /tmp/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
+          /tmp/gitleaks detect --source . --redact
+          rm -f /tmp/gitleaks /tmp/gitleaks.tar.gz
+
+  windows-signed-release:
+    name: Windows (MSVC x64) — SignPath
+    runs-on: windows-latest
+    needs: privacy
+    environment: release
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # Swatinem/rust-cache@v2
+      - name: Extract workspace version
+        id: meta
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $cargoToml = Get-Content -LiteralPath "Cargo.toml" -Raw -Encoding UTF8
+          $wsMatch = [regex]::Match($cargoToml, '(?ms)^\[workspace\.package\]\s*(.*?)(?=^\[|\z)')
+          if (-not $wsMatch.Success) { throw "Missing [workspace.package] in Cargo.toml" }
+          $verMatch = [regex]::Match($wsMatch.Groups[1].Value, '(?m)^\s*version\s*=\s*"([^"]+)"')
+          if (-not $verMatch.Success) { throw "Missing version in [workspace.package]" }
+          "version=$($verMatch.Groups[1].Value)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+      - name: Run workspace tests
+        run: cargo test --workspace --locked
+      - name: Build release binaries
+        run: cargo build --release --locked -p hubneuro-app -p hubneuro-cli
+      - name: Stage unsigned binaries (only first-party executables)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path unsigned-bin | Out-Null
+          Copy-Item target/release/hubneuro-app.exe unsigned-bin/
+          Copy-Item target/release/hub.exe unsigned-bin/
+      - name: Upload unsigned portable binaries artifact
+        id: upload-unsigned-bin
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # actions/upload-artifact@v4
+        with:
+          name: unsigned-windows-x64-bin
+          path: unsigned-bin/*
+          if-no-files-found: error
+      - name: Sign portable binaries with SignPath Foundation
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: hubneuro-desktop
+          signing-policy-slug: release-signing
+          github-artifact-id: ${{ steps.upload-unsigned-bin.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed-bin
+      - name: Verify Authenticode signatures on portable binaries
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          foreach ($exe in @("signed-bin/hubneuro-app.exe", "signed-bin/hub.exe")) {
+            $sig = Get-AuthenticodeSignature -LiteralPath $exe
+            if ($sig.Status -ne "Valid") {
+              throw "Invalid Authenticode signature on ${exe}: $($sig.Status)"
+            }
+            Write-Host "OK: $exe -> $($sig.SignerCertificate.Subject)"
+          }
+      - name: Package signed portable ZIP
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release-out | Out-Null
+          Compress-Archive -Path signed-bin/hubneuro-app.exe,signed-bin/hub.exe -DestinationPath release-out/hubneuro-desktop-windows-x64.zip -Force
+      - name: Build Inno Setup installer from signed binaries
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $isccPath = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path -LiteralPath $isccPath)) {
+            choco install innosetup -y --no-progress
+          }
+          $sourceDir = (Resolve-Path -LiteralPath "signed-bin").Path
+          New-Item -ItemType Directory -Force -Path unsigned-installer | Out-Null
+          $outDir = (Resolve-Path -LiteralPath "unsigned-installer").Path
+          & $isccPath "/DAppVersion=${{ steps.meta.outputs.version }}" "/DSourceDir=$sourceDir" "/DOutputDir=$outDir" "packaging/windows/hubneuro-desktop.iss"
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+      - name: Upload unsigned installer artifact
+        id: upload-unsigned-installer
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # actions/upload-artifact@v4
+        with:
+          name: unsigned-windows-x64-installer
+          path: unsigned-installer/HubNeuro-Desktop-${{ steps.meta.outputs.version }}-setup-x64.exe
+          if-no-files-found: error
+      - name: Sign Inno Setup installer with SignPath Foundation
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: hubneuro-desktop
+          signing-policy-slug: release-signing
+          github-artifact-id: ${{ steps.upload-unsigned-installer.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed-installer
+          parameters: |
+            version: ${{ steps.meta.outputs.version }}
+      - name: Verify installer signature and compute SHA256SUMS.txt AFTER signing
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $setupExe = "signed-installer/HubNeuro-Desktop-${{ steps.meta.outputs.version }}-setup-x64.exe"
+          $sig = Get-AuthenticodeSignature -LiteralPath $setupExe
+          if ($sig.Status -ne "Valid") {
+            throw "Invalid Authenticode signature on ${setupExe}: $($sig.Status)"
+          }
+          Copy-Item -LiteralPath $setupExe -Destination release-out/
+          $files = @(
+            "release-out/hubneuro-desktop-windows-x64.zip",
+            "release-out/HubNeuro-Desktop-${{ steps.meta.outputs.version }}-setup-x64.exe"
+          )
+          $lines = foreach ($file in $files) {
+            $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
+            $name = [System.IO.Path]::GetFileName($file)
+            "$hash  $name"
+          }
+          [System.IO.File]::WriteAllText("release-out/SHA256SUMS.txt", (($lines -join "`n") + "`n"), [System.Text.UTF8Encoding]::new($false))
+          Get-Content -LiteralPath "release-out/SHA256SUMS.txt"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # actions/upload-artifact@v4
+        with:
+          name: hubneuro-desktop-windows-signed-release
+          path: release-out/*
+          if-no-files-found: error
