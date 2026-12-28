@@ -1,0 +1,15 @@
+[package]
+name = "hubneuro-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "hub"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+hubneuro-core = { path = "../hubneuro-core" }
+hubneuro-skills = { path = "../hubneuro-skills" }
+tokio.workspace = true

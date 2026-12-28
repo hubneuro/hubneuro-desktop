@@ -1,0 +1,14 @@
+/target/
+**/*.rs.bk
+Cargo.lock.bak
+.env
+.env.*
+*.key
+*.keys
+*.pem
+*.db
+*.db-wal
+*.db-shm
+.hubneuro/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,499 @@
+# Reference template for SignPath Foundation release signing.
+# Do NOT activate in .github/workflows/ until:
+#   1. SignPath Foundation approves the project and policies are configured.
+#   2. Both `test-signing-portable` and `test-signing-installer` succeed end-to-end.
+#   3. Protected GitHub Environments (`release` restricted to protected v*.*.* tags,
+#      `test-signing` for manual runs) and required secrets/vars are configured.
+#   4. All pinned 40-character Action SHAs are re-verified via `git ls-remote`.
+
+name: Windows Signed Release (SignPath)
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Manual runs only execute test-signing (never release-signing)"
+        required: true
+        default: "test-signing"
+        type: choice
+        options:
+          - test-signing
+
+permissions:
+  contents: read
+
+concurrency:
+  group: signpath-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  validate-ref:
+    name: Validate Ref and Version Contract
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      commit_sha: ${{ steps.check.outputs.commit_sha }}
+      signing_track: ${{ steps.check.outputs.signing_track }}
+      cargo_lock_sha256: ${{ steps.check.outputs.cargo_lock_sha256 }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify repository, tag ref, main ancestry, and Cargo.toml semver
+        id: check
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF_FULL: ${{ github.ref }}
+          GITHUB_REPO: ${{ github.repository }}
+          GITHUB_SHA_FULL: ${{ github.sha }}
+          DISPATCH_MODE: ${{ inputs.mode }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, os, pathlib, re, subprocess, sys, tomllib
+
+          event = os.environ["EVENT_NAME"]
+          ref = os.environ["GITHUB_REF_FULL"]
+          repo = os.environ["GITHUB_REPO"]
+          sha = os.environ["GITHUB_SHA_FULL"]
+          dispatch_mode = os.environ.get("DISPATCH_MODE", "")
+
+          if repo != "hubneuro/hubneuro-desktop":
+              sys.exit(f"FAIL: unexpected repository {repo!r}; signing allowed only on hubneuro/hubneuro-desktop")
+
+          cargo = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))
+          version = cargo.get("workspace", {}).get("package", {}).get("version", "")
+          if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+              sys.exit(f"FAIL: workspace.package.version must be numeric X.Y.Z, got {version!r}")
+
+          if event == "push":
+              expected_ref = f"refs/tags/v{version}"
+              if ref != expected_ref:
+                  sys.exit(f"FAIL: tag ref {ref!r} does not match expected {expected_ref!r}")
+              # Ensure the tagged commit is an ancestor of origin/main
+              subprocess.run(
+                  ["git", "merge-base", "--is-ancestor", sha, "refs/remotes/origin/main"],
+                  check=True,
+              )
+              track = "release"
+          elif event == "workflow_dispatch":
+              if dispatch_mode != "test-signing":
+                  sys.exit("FAIL: workflow_dispatch is restricted to test-signing only")
+              track = "test"
+          else:
+              sys.exit(f"FAIL: unsupported event {event!r}")
+
+          lock_sha = hashlib.sha256(pathlib.Path("Cargo.lock").read_bytes()).hexdigest()
+          out_path = pathlib.Path(os.environ["GITHUB_OUTPUT"])
+          with out_path.open("a", encoding="utf-8") as fh:
+              fh.write(f"version={version}\n")
+              fh.write(f"commit_sha={sha}\n")
+              fh.write(f"signing_track={track}\n")
+              fh.write(f"cargo_lock_sha256={lock_sha}\n")
+          print(f"VALIDATED track={track} version={version} sha={sha}")
+          PY
+
+  privacy:
+    name: Privacy and History Secret Scan
+    runs-on: ubuntu-latest
+    needs: validate-ref
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check bundled skills and public repository tree
+        run: ./scripts/check-skills-privacy.sh --public
+      - name: Scan working tree and git history with pinned gitleaks
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz" -o /tmp/gitleaks.tar.gz
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  /tmp/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
+          /tmp/gitleaks detect --no-git --source . --redact
+          /tmp/gitleaks detect --source . --redact
+          rm -f /tmp/gitleaks /tmp/gitleaks.tar.gz
+
+  linux-verify-sbom:
+    name: Linux Tests, Clippy, and Full-Graph SBOM
+    runs-on: ubuntu-latest
+    needs: [validate-ref, privacy]
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Linux GUI build dependencies for GPUI
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config build-essential libdbus-1-dev \
+            libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-xkb-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libfontconfig1-dev libfreetype-dev libvulkan-dev libegl1-mesa-dev
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # Swatinem/rust-cache@v2
+      - name: Fetch full locked crate graph for complete SBOM
+        run: cargo fetch --locked
+      - name: Run workspace tests and clippy
+        run: |
+          cargo test --workspace --locked
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Audit licenses and generate full-graph CycloneDX 1.5 SBOM
+        env:
+          SOURCE_DATE_EPOCH: "0"
+        run: ./scripts/generate-sbom.sh --check --out "${RUNNER_TEMP}/sbom-cyclonedx.json"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # actions/upload-artifact@v4
+        with:
+          name: release-sbom-cyclonedx
+          path: ${{ runner.temp }}/sbom-cyclonedx.json
+          if-no-files-found: error
+
+  windows-build:
+    name: Windows (MSVC x64) — Build Unsigned Binaries
+    runs-on: windows-latest
+    needs: [validate-ref, privacy]
+    timeout-minutes: 45
+    outputs:
+      unsigned_bin_artifact_id: ${{ steps.upload-unsigned-bin.outputs.artifact-id }}
+      rustc_version: ${{ steps.toolchain.outputs.rustc_version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # Swatinem/rust-cache@v2
+      - name: Record toolchain version
+        id: toolchain
+        shell: pwsh
+        run: |
+          $ver = (& rustc --version).Trim()
+          "rustc_version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+      - name: Run workspace tests and build release binaries
+        run: |
+          cargo test --workspace --locked
+          cargo build --release --locked -p hubneuro-app -p hubneuro-cli
+      - name: Stage exact two first-party PE files outside checkout
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $stage = Join-Path $env:RUNNER_TEMP "signpath-unsigned-bin"
+          if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
+          New-Item -ItemType Directory -Path $stage | Out-Null
+          Copy-Item -LiteralPath "target/release/hubneuro-app.exe" -Destination (Join-Path $stage "hubneuro-app.exe")
+          Copy-Item -LiteralPath "target/release/hub.exe" -Destination (Join-Path $stage "hub.exe")
+          $items = @(Get-ChildItem -LiteralPath $stage -Force | Select-Object -ExpandProperty Name | Sort-Object)
+          if (($items -join ",") -ne "hub.exe,hubneuro-app.exe") {
+            throw "Unexpected unsigned staging contents: $($items -join ', ')"
+          }
+      - name: Upload unsigned portable binaries artifact
+        id: upload-unsigned-bin
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # actions/upload-artifact@v4
+        with:
+          name: unsigned-windows-x64-bin
+          path: |
+            ${{ runner.temp }}/signpath-unsigned-bin/hubneuro-app.exe
+            ${{ runner.temp }}/signpath-unsigned-bin/hub.exe
+          if-no-files-found: error
+
+  # Signing jobs run WITHOUT checkout, WITHOUT caches, and WITHOUT project build scripts.
+  sign-bin:
+    name: Sign Portable Binaries (SignPath)
+    runs-on: windows-latest
+    needs: [validate-ref, privacy, linux-verify-sbom, windows-build]
+    timeout-minutes: 30
+    environment: ${{ needs.validate-ref.outputs.signing_track == 'release' && 'release' || 'test-signing' }}
+    outputs:
+      signing_request_id: ${{ steps.submit-bin.outputs.signing-request-id }}
+    steps:
+      - name: Submit portable binaries to SignPath
+        id: submit-bin
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: hubneuro-desktop
+          signing-policy-slug: ${{ needs.validate-ref.outputs.signing_track == 'release' && 'release-signing-portable' || 'test-signing-portable' }}
+          github-artifact-id: ${{ needs.windows-build.outputs.unsigned_bin_artifact_id }}
+          wait-for-completion: true
+          output-artifact-directory: ${{ runner.temp }}/signed-bin
+      - name: Upload signed portable binaries artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # actions/upload-artifact@v4
+        with:
+          name: signed-windows-x64-bin
+          path: |
+            ${{ runner.temp }}/signed-bin/hubneuro-app.exe
+            ${{ runner.temp }}/signed-bin/hub.exe
+          if-no-files-found: error
+
+  verify-bin:
+    name: Verify Signed Portable Binaries
+    runs-on: windows-latest
+    needs: [validate-ref, sign-bin]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # actions/download-artifact@v4
+        with:
+          name: signed-windows-x64-bin
+          path: ${{ runner.temp }}/verify-bin
+      - name: Verify Authenticode, Subject/Issuer, Timestamp, and signtool /pa
+        env:
+          SIGNING_TRACK: ${{ needs.validate-ref.outputs.signing_track }}
+          EXPECTED_SUBJECT: ${{ vars.SIGNPATH_EXPECTED_SUBJECT }}
+          EXPECTED_ISSUER: ${{ vars.SIGNPATH_EXPECTED_ISSUER }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $dir = Join-Path $env:RUNNER_TEMP "verify-bin"
+          $items = @(Get-ChildItem -LiteralPath $dir -Force | Select-Object -ExpandProperty Name | Sort-Object)
+          if (($items -join ",") -ne "hub.exe,hubneuro-app.exe") {
+            throw "Unexpected signed binary set: $($items -join ', ')"
+          }
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
+          if ($null -eq $signtool) { throw "signtool.exe not found on windows-latest runner" }
+          foreach ($name in @("hubneuro-app.exe", "hub.exe")) {
+            $exe = Join-Path $dir $name
+            $sig = Get-AuthenticodeSignature -LiteralPath $exe
+            if ($sig.Status -ne "Valid") { throw "Authenticode invalid on ${name}: $($sig.Status)" }
+            if ($null -eq $sig.TimeStamperCertificate) { throw "Missing RFC 3161 timestamp on $name" }
+            if ($env:SIGNING_TRACK -eq "release") {
+              if ([string]::IsNullOrWhiteSpace($env:EXPECTED_SUBJECT) -or $sig.SignerCertificate.Subject -notlike "*$($env:EXPECTED_SUBJECT)*") {
+                throw "Unexpected certificate subject on ${name}: $($sig.SignerCertificate.Subject)"
+              }
+              if (-not [string]::IsNullOrWhiteSpace($env:EXPECTED_ISSUER) -and $sig.SignerCertificate.Issuer -notlike "*$($env:EXPECTED_ISSUER)*") {
+                throw "Unexpected certificate issuer on ${name}: $($sig.SignerCertificate.Issuer)"
+              }
+            }
+            & $signtool.FullName verify /pa /all /v $exe
+            if ($LASTEXITCODE -ne 0) { throw "signtool verify failed on $name (exit $LASTEXITCODE)" }
+          }
+
+  build-installer:
+    name: Build Inno Setup Installer from Signed Binaries
+    runs-on: windows-latest
+    needs: [validate-ref, verify-bin]
+    timeout-minutes: 20
+    outputs:
+      unsigned_installer_artifact_id: ${{ steps.upload-unsigned-installer.outputs.artifact-id }}
+      iscc_version: ${{ steps.iscc.outputs.iscc_version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # actions/download-artifact@v4
+        with:
+          name: signed-windows-x64-bin
+          path: ${{ runner.temp }}/signed-bin
+      - name: Compile Inno Setup installer and verify PE VersionInfo
+        id: iscc
+        env:
+          APP_VERSION: ${{ needs.validate-ref.outputs.version }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $isccPath = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path -LiteralPath $isccPath)) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "Failed to install Inno Setup (exit $LASTEXITCODE)" }
+          }
+          if (-not (Test-Path -LiteralPath $isccPath)) { throw "ISCC.exe missing at $isccPath" }
+          $isccVer = (Get-Item -LiteralPath $isccPath).VersionInfo.ProductVersion
+          "iscc_version=$isccVer" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+          $sourceDir = Join-Path $env:RUNNER_TEMP "signed-bin"
+          $outDir = Join-Path $env:RUNNER_TEMP "unsigned-installer"
+          if (Test-Path -LiteralPath $outDir) { Remove-Item -LiteralPath $outDir -Recurse -Force }
+          New-Item -ItemType Directory -Path $outDir | Out-Null
+
+          & $isccPath "/DAppVersion=$($env:APP_VERSION)" "/DSourceDir=$sourceDir" "/DOutputDir=$outDir" "packaging/windows/hubneuro-desktop.iss"
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+
+          $expectedName = "HubNeuro-Desktop-$($env:APP_VERSION)-setup-x64.exe"
+          $setupPath = Join-Path $outDir $expectedName
+          if (-not (Test-Path -LiteralPath $setupPath)) { throw "Expected installer missing: $expectedName" }
+          $vi = (Get-Item -LiteralPath $setupPath).VersionInfo
+          if ($vi.ProductName -ne "HubNeuro Desktop") { throw "ProductName mismatch: $($vi.ProductName)" }
+          if ($vi.ProductVersion -ne $env:APP_VERSION -and $vi.ProductVersion -ne "$($env:APP_VERSION).0") {
+            throw "ProductVersion mismatch: $($vi.ProductVersion)"
+          }
+          Write-Host "Verified installer metadata: ProductName=$($vi.ProductName), ProductVersion=$($vi.ProductVersion)"
+      - name: Upload unsigned installer artifact
+        id: upload-unsigned-installer
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # actions/upload-artifact@v4
+        with:
+          name: unsigned-windows-x64-installer
+          path: ${{ runner.temp }}/unsigned-installer/HubNeuro-Desktop-${{ needs.validate-ref.outputs.version }}-setup-x64.exe
+          if-no-files-found: error
+
+  sign-installer:
+    name: Sign Inno Setup Installer (SignPath)
+    runs-on: windows-latest
+    needs: [validate-ref, build-installer]
+    timeout-minutes: 30
+    environment: ${{ needs.validate-ref.outputs.signing_track == 'release' && 'release' || 'test-signing' }}
+    outputs:
+      signing_request_id: ${{ steps.submit-installer.outputs.signing-request-id }}
+    steps:
+      - name: Submit installer to SignPath
+        id: submit-installer
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: hubneuro-desktop
+          signing-policy-slug: ${{ needs.validate-ref.outputs.signing_track == 'release' && 'release-signing-installer' || 'test-signing-installer' }}
+          github-artifact-id: ${{ needs.build-installer.outputs.unsigned_installer_artifact_id }}
+          wait-for-completion: true
+          output-artifact-directory: ${{ runner.temp }}/signed-installer
+          parameters: |
+            version: ${{ needs.validate-ref.outputs.version }}
+      - name: Upload signed installer artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # actions/upload-artifact@v4
+        with:
+          name: signed-windows-x64-installer
+          path: ${{ runner.temp }}/signed-installer/HubNeuro-Desktop-${{ needs.validate-ref.outputs.version }}-setup-x64.exe
+          if-no-files-found: error
+
+  verify-and-package:
+    name: Verify Installer, Compare Extracted PEs, Manifest & SHA256SUMS
+    runs-on: windows-latest
+    needs: [validate-ref, linux-verify-sbom, windows-build, sign-bin, build-installer, sign-installer]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # actions/download-artifact@v4
+        with:
+          name: signed-windows-x64-bin
+          path: ${{ runner.temp }}/final-bin
+      - uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # actions/download-artifact@v4
+        with:
+          name: signed-windows-x64-installer
+          path: ${{ runner.temp }}/final-installer
+      - uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # actions/download-artifact@v4
+        with:
+          name: release-sbom-cyclonedx
+          path: ${{ runner.temp }}/final-sbom
+      - name: Verify installer signature, install to clean dir, package ZIP, manifest and SHA256SUMS
+        env:
+          APP_VERSION: ${{ needs.validate-ref.outputs.version }}
+          COMMIT_SHA: ${{ needs.validate-ref.outputs.commit_sha }}
+          SIGNING_TRACK: ${{ needs.validate-ref.outputs.signing_track }}
+          CARGO_LOCK_SHA256: ${{ needs.validate-ref.outputs.cargo_lock_sha256 }}
+          RUSTC_VERSION: ${{ needs.windows-build.outputs.rustc_version }}
+          ISCC_VERSION: ${{ needs.build-installer.outputs.iscc_version }}
+          BIN_ART_ID: ${{ needs.windows-build.outputs.unsigned_bin_artifact_id }}
+          INST_ART_ID: ${{ needs.build-installer.outputs.unsigned_installer_artifact_id }}
+          BIN_REQ_ID: ${{ needs.sign-bin.outputs.signing_request_id }}
+          INST_REQ_ID: ${{ needs.sign-installer.outputs.signing_request_id }}
+          EXPECTED_SUBJECT: ${{ vars.SIGNPATH_EXPECTED_SUBJECT }}
+          EXPECTED_ISSUER: ${{ vars.SIGNPATH_EXPECTED_ISSUER }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $setupName = "HubNeuro-Desktop-$($env:APP_VERSION)-setup-x64.exe"
+          $setupExe = Join-Path (Join-Path $env:RUNNER_TEMP "final-installer") $setupName
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
+          if ($null -eq $signtool) { throw "signtool.exe missing" }
+
+          $sig = Get-AuthenticodeSignature -LiteralPath $setupExe
+          if ($sig.Status -ne "Valid") { throw "Invalid installer signature: $($sig.Status)" }
+          if ($null -eq $sig.TimeStamperCertificate) { throw "Missing RFC 3161 timestamp on installer" }
+          if ($env:SIGNING_TRACK -eq "release") {
+            if ([string]::IsNullOrWhiteSpace($env:EXPECTED_SUBJECT) -or $sig.SignerCertificate.Subject -notlike "*$($env:EXPECTED_SUBJECT)*") {
+              throw "Unexpected installer certificate subject: $($sig.SignerCertificate.Subject)"
+            }
+          }
+          & $signtool.FullName verify /pa /all /v $setupExe
+          if ($LASTEXITCODE -ne 0) { throw "signtool verify failed on installer (exit $LASTEXITCODE)" }
+
+          # Build portable ZIP with signed binaries + LICENSE + THIRD_PARTY_NOTICES
+          $zipStage = Join-Path $env:RUNNER_TEMP "zip-stage"
+          $releaseOut = Join-Path $env:RUNNER_TEMP "release-out"
+          foreach ($d in @($zipStage, $releaseOut)) {
+            if (Test-Path -LiteralPath $d) { Remove-Item -LiteralPath $d -Recurse -Force }
+            New-Item -ItemType Directory -Path $d | Out-Null
+          }
+          Copy-Item -LiteralPath (Join-Path $env:RUNNER_TEMP "final-bin/hubneuro-app.exe") -Destination $zipStage
+          Copy-Item -LiteralPath (Join-Path $env:RUNNER_TEMP "final-bin/hub.exe") -Destination $zipStage
+          Copy-Item -LiteralPath "LICENSE" -Destination (Join-Path $zipStage "LICENSE")
+          Copy-Item -LiteralPath "THIRD_PARTY_NOTICES" -Destination (Join-Path $zipStage "THIRD_PARTY_NOTICES")
+
+          $zipOut = Join-Path $releaseOut "hubneuro-desktop-windows-x64.zip"
+          Compress-Archive -Path (Join-Path $zipStage "hubneuro-app.exe"),(Join-Path $zipStage "hub.exe"),(Join-Path $zipStage "LICENSE"),(Join-Path $zipStage "THIRD_PARTY_NOTICES") -DestinationPath $zipOut -Force
+
+          # Install signed Setup into a clean directory and confirm installed PEs match signed ZIP PEs byte-for-byte
+          $cleanInstall = Join-Path $env:RUNNER_TEMP "clean-setup-verify"
+          if (Test-Path -LiteralPath $cleanInstall) { Remove-Item -LiteralPath $cleanInstall -Recurse -Force }
+          $proc = Start-Process -FilePath $setupExe -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/DIR=$cleanInstall" -Wait -PassThru
+          if ($proc.ExitCode -ne 0) { throw "Silent install verification failed with exit $($proc.ExitCode)" }
+          foreach ($bin in @("hubneuro-app.exe", "hub.exe")) {
+            $hZip = (Get-FileHash -LiteralPath (Join-Path $zipStage $bin) -Algorithm SHA256).Hash.ToLowerInvariant()
+            $hInst = (Get-FileHash -LiteralPath (Join-Path $cleanInstall $bin) -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($hZip -ne $hInst) { throw "Installed $bin SHA-256 mismatch vs portable ZIP ($hInst != $hZip)" }
+          }
+
+          Copy-Item -LiteralPath $setupExe -Destination (Join-Path $releaseOut $setupName)
+          Copy-Item -LiteralPath (Join-Path $env:RUNNER_TEMP "final-sbom/sbom-cyclonedx.json") -Destination (Join-Path $releaseOut "sbom-cyclonedx.json")
+
+          $manifest = [ordered]@{
+            schema_version = 1
+            signing_track = $env:SIGNING_TRACK
+            version = $env:APP_VERSION
+            git_sha = $env:COMMIT_SHA
+            git_ref = $env:GITHUB_REF
+            run_id = $env:GITHUB_RUN_ID
+            run_attempt = $env:GITHUB_RUN_ATTEMPT
+            target = "x86_64-pc-windows-msvc"
+            rustc_version = $env:RUSTC_VERSION
+            iscc_version = $env:ISCC_VERSION
+            cargo_lock_sha256 = $env:CARGO_LOCK_SHA256
+            unsigned_bin_artifact_id = $env:BIN_ART_ID
+            unsigned_installer_artifact_id = $env:INST_ART_ID
+            sign_bin_request_id = $env:BIN_REQ_ID
+            sign_installer_request_id = $env:INST_REQ_ID
+            files = [ordered]@{}
+          }
+          foreach ($rel in @("hubneuro-desktop-windows-x64.zip", $setupName, "sbom-cyclonedx.json")) {
+            $p = Join-Path $releaseOut $rel
+            $manifest.files[$rel] = [ordered]@{
+              bytes = (Get-Item -LiteralPath $p).Length
+              sha256 = (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLowerInvariant()
+            }
+          }
+          $manifestPath = Join-Path $releaseOut "release-manifest.json"
+          [System.IO.File]::WriteAllText($manifestPath, ($manifest | ConvertTo-Json -Depth 6) + "`n", [System.Text.UTF8Encoding]::new($false))
+
+          $sumTargets = @(
+            "hubneuro-desktop-windows-x64.zip",
+            $setupName,
+            "sbom-cyclonedx.json",
+            "release-manifest.json"
+          )
+          $lines = foreach ($rel in $sumTargets) {
+            $p = Join-Path $releaseOut $rel
+            $h = (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$h  $rel"
+          }
+          $sumsPath = Join-Path $releaseOut "SHA256SUMS.txt"
+          [System.IO.File]::WriteAllText($sumsPath, (($lines -join "`n") + "`n"), [System.Text.UTF8Encoding]::new($false))
+          Get-Content -LiteralPath $sumsPath
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # actions/upload-artifact@v4
+        with:
+          name: hubneuro-desktop-windows-${{ needs.validate-ref.outputs.signing_track }}-signed
+          path: ${{ runner.temp }}/release-out/*
+          if-no-files-found: error

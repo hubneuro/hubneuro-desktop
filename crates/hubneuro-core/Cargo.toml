@@ -1,0 +1,39 @@
+[package]
+name = "hubneuro-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+base64.workspace = true
+bytes.workspace = true
+dirs.workspace = true
+dunce.workspace = true
+futures-util.workspace = true
+getrandom.workspace = true
+grep-regex.workspace = true
+grep-searcher.workspace = true
+httparse.workspace = true
+hubneuro-skills = { path = "../hubneuro-skills" }
+ignore.workspace = true
+reqwest.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+similar.workspace = true
+subtle.workspace = true
+sysinfo = "0.31.4"
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { workspace = true, features = ["windows-native"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { workspace = true, features = ["apple-native"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { workspace = true, features = ["sync-secret-service", "crypto-rust"] }
