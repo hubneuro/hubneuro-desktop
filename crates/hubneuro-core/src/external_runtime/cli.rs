@@ -1,6 +1,7 @@
 //! Protocol-oriented CLI adapters (`JsonRpcStdio` and `NdjsonOneShot`).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -8,6 +9,11 @@ use tokio::sync::mpsc;
 
 use crate::agent::{AgentEvent, ToolExecutionStatus, TurnStopReason};
 use crate::gateway::{GatewayError, Usage};
+use crate::runtime::{
+    COORDINATOR_CHANNEL_CAPACITY, EngineEvent, EngineExit, RuntimeCapabilities, RuntimeEngine,
+    RuntimeId, RuntimeInput, RuntimeTurnFuture, reconcile_external_exit,
+    run_agent_future_with_bridge,
+};
 use crate::security::ToolKind;
 use crate::tools::Cancellation;
 
@@ -142,14 +148,13 @@ impl CliRuntimeAdapter {
             .await;
 
         if result.is_ok() && !saw_done {
+            let eof_err = ExternalRuntimeError::PrematureEof;
             let _ = events
-                .send(AgentEvent::Done {
-                    steps: u32::try_from(step_counter.max(0)).unwrap_or(u32::MAX),
-                    checkpoint_ids: Vec::new(),
-                    stop_reason: TurnStopReason::EndTurn,
-                    assistant_message_id: None,
-                })
+                .send(AgentEvent::Error(GatewayError::Network(
+                    eof_err.user_message_ru(),
+                )))
                 .await;
+            result = Err(eof_err);
         }
         result
     }
@@ -178,16 +183,20 @@ impl CliRuntimeAdapter {
         process.send_line(line).await?;
 
         let mut step_counter = 0i64;
+        let mut saw_done = false;
         let mut result = Ok(());
 
         loop {
             let next = match process.recv_line_with_cancel(cancellation).await {
                 Ok(Some(line)) => line,
                 Ok(None) => {
-                    result = Err(ExternalRuntimeError::ProcessExited {
-                        code: None,
-                        stderr_tail: process.stderr_snapshot(),
-                    });
+                    let eof_err = ExternalRuntimeError::PrematureEof;
+                    let _ = events
+                        .send(AgentEvent::Error(GatewayError::Network(
+                            eof_err.user_message_ru(),
+                        )))
+                        .await;
+                    result = Err(eof_err);
                     break;
                 }
                 Err(ExternalRuntimeError::Cancelled) => {
@@ -230,15 +239,23 @@ impl CliRuntimeAdapter {
             if let Some(method) = obj.get("method").and_then(Value::as_str) {
                 if method == "event"
                     && let Some(params) = obj.get("params")
-                    && let NdjsonFlow::Error(msg) =
-                        dispatch_ndjson_event(params, &mut step_counter, &events).await
                 {
-                    let proto = ExternalRuntimeError::Protocol(msg);
-                    let _ = events
-                        .send(AgentEvent::Error(GatewayError::Network(proto.user_message_ru())))
-                        .await;
-                    result = Err(proto);
-                    break;
+                    match dispatch_ndjson_event(params, &mut step_counter, &events).await {
+                        NdjsonFlow::Continue => {}
+                        NdjsonFlow::Done => {
+                            saw_done = true;
+                        }
+                        NdjsonFlow::Error(msg) => {
+                            let proto = ExternalRuntimeError::Protocol(msg);
+                            let _ = events
+                                .send(AgentEvent::Error(GatewayError::Network(
+                                    proto.user_message_ru(),
+                                )))
+                                .await;
+                            result = Err(proto);
+                            break;
+                        }
+                    }
                 }
                 continue;
             }
@@ -254,7 +271,7 @@ impl CliRuntimeAdapter {
                         .send(AgentEvent::Error(GatewayError::Network(proto.user_message_ru())))
                         .await;
                     result = Err(proto);
-                } else {
+                } else if !saw_done {
                     let _ = events
                         .send(AgentEvent::Done {
                             steps: u32::try_from(step_counter.max(0)).unwrap_or(u32::MAX),
@@ -431,5 +448,83 @@ async fn dispatch_ndjson_event(
             NdjsonFlow::Error(msg)
         }
         _ => NdjsonFlow::Continue,
+    }
+}
+
+/// [`RuntimeEngine`] wrapper driving [`CliRuntimeAdapter`] through the shared coordinator.
+pub struct ExternalCliEngine {
+    verified: Mutex<Option<VerifiedExecutable>>,
+    manifest: RuntimeManifest,
+    cwd: PathBuf,
+    env_cfg: ProcessEnvConfig,
+    uses_proxy: bool,
+}
+
+impl ExternalCliEngine {
+    pub fn new(
+        verified: VerifiedExecutable,
+        manifest: RuntimeManifest,
+        cwd: PathBuf,
+        env_cfg: ProcessEnvConfig,
+        uses_proxy: bool,
+    ) -> Self {
+        Self {
+            verified: Mutex::new(Some(verified)),
+            manifest,
+            cwd,
+            env_cfg,
+            uses_proxy,
+        }
+    }
+}
+
+impl RuntimeEngine for ExternalCliEngine {
+    fn id(&self) -> RuntimeId {
+        RuntimeId::ExternalCli
+    }
+
+    fn capabilities(&self) -> RuntimeCapabilities {
+        RuntimeCapabilities::external_cli(self.uses_proxy)
+    }
+
+    fn run_turn<'a>(
+        &'a self,
+        input: RuntimeInput<'a>,
+        tx: mpsc::Sender<EngineEvent>,
+    ) -> RuntimeTurnFuture<'a> {
+        Box::pin(async move {
+            let verified = match self
+                .verified
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take()
+            {
+                Some(v) => v,
+                None => {
+                    return EngineExit::setup_failed(
+                        "Исполняемый файл уже был использован для другого запуска.",
+                    );
+                }
+            };
+            let adapter = match CliRuntimeAdapter::new(self.manifest.clone()) {
+                Ok(a) => a,
+                Err(err) => return EngineExit::setup_failed(err.user_message_ru()),
+            };
+            let (agent_tx, agent_rx) = mpsc::channel::<AgentEvent>(COORDINATOR_CHANNEL_CAPACITY);
+            let turn_fut = async {
+                adapter
+                    .run_prompt(
+                        verified,
+                        &self.cwd,
+                        &self.env_cfg,
+                        input.prompt,
+                        input.ctx.cancellation.as_ref(),
+                        agent_tx,
+                    )
+                    .await
+                    .map(|()| Vec::new())
+            };
+            run_agent_future_with_bridge(turn_fut, agent_rx, tx, reconcile_external_exit).await
+        })
     }
 }

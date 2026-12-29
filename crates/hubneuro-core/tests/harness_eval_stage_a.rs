@@ -246,10 +246,11 @@ async fn run_command_failing_preserves_error_tail_and_marks_failed() {
     grants.set(ToolKind::Shell, "*");
     let ctx = ToolContext::new(&jail, &storage, sid, 1, Profile::Code, &grants);
 
-    #[cfg(windows)]
-    let cmd = "1..120 | ForEach-Object { Write-Output 'noisy repeated line' }; Write-Error 'error: final failure marker'; exit 2";
-    #[cfg(not(windows))]
-    let cmd = "i=1; while [ $i -le 120 ]; do echo 'noisy repeated line'; i=$((i+1)); done; echo 'error: final failure marker' >&2; exit 2";
+    // Use a direct allowlisted command (`jq` with a missing path) that prints
+    // noisy output before exiting with code 2, staying B4-compliant across OS runners.
+    let noisy = serde_json::json!({ "lines": vec!["noisy repeated line"; 120] }).to_string();
+    fs::write(dir.0.join("noisy.json"), noisy).expect("write noisy fixture");
+    let cmd = "jq -r .lines[] noisy.json missing_final_marker.json";
 
     let out = run_command(&ctx, cmd, Some(10), None)
         .await
@@ -258,7 +259,7 @@ async fn run_command_failing_preserves_error_tail_and_marks_failed() {
         ToolOutcome::Completed(output) => {
             assert!(output.failed, "non-zero exit must set failed=true");
             assert!(output.text.contains("exit code: 2"));
-            assert!(output.text.contains("final failure marker"));
+            assert!(output.text.contains("missing_final_marker.json"));
             assert!(output.text.contains("repeated"));
             assert!(output.text.len() <= 4_096);
         }
@@ -299,7 +300,7 @@ async fn agent_deduplicates_reads_invalidates_on_write_and_keeps_eco_prefix_stab
             // Step 4: read app.txt again -> must return updated content (not unchanged)
             tool_call_sse("c4", "read_file", &serde_json::json!({"path": "app.txt"}), None),
             // Step 5: finish
-            "data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\ndata: [DONE]\n\n".to_owned(),
+            "data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_owned(),
         ];
         for sse in responses {
             let Ok(Ok((mut stream, _))) =
@@ -476,7 +477,8 @@ async fn agent_max_steps_emits_clean_done_with_attached_checkpoints() {
 #[tokio::test]
 async fn agent_maps_nonzero_command_to_failed_invalidates_read_cache_and_reports_effective_model() {
     let dir = TempDir::new("agent-cmd-cache-model");
-    fs::write(dir.0.join("file.txt"), "v1\n").expect("write v1");
+    let file_path = dir.0.join("file.txt");
+    fs::write(&file_path, "v1\n").expect("write v1");
     let jail = WorkspaceJail::new(&dir.0).expect("jail");
     let storage = Storage::in_memory().expect("storage");
     let sid = storage
@@ -487,24 +489,27 @@ async fn agent_maps_nonzero_command_to_failed_invalidates_read_cache_and_reports
 
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
+    let file_for_server = file_path.clone();
     let server = tokio::spawn(async move {
-        #[cfg(windows)]
-        let mutate_fail_cmd = "Set-Content -Path file.txt -Value 'v2'; Write-Error 'error: cmd failed'; exit 3";
-        #[cfg(not(windows))]
-        let mutate_fail_cmd = "printf 'v2\\n' > file.txt; echo 'error: cmd failed' >&2; exit 3";
+        // Direct allowlisted command exits 2 with stderr while staying B4-compliant across OS runners.
+        let mutate_fail_cmd = "jq -r . missing_cmd_failed.txt";
         let responses = [
             tool_call_sse("r1", "read_file", &serde_json::json!({"path": "file.txt"}), None),
             tool_call_sse("cmd1", "run_command", &serde_json::json!({"command": mutate_fail_cmd}), None),
             tool_call_sse("r2", "read_file", &serde_json::json!({"path": "file.txt"}), None),
-            "data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\ndata: [DONE]\n\n".to_owned(),
+            "data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_owned(),
         ];
-        for sse in responses {
+        for (idx, sse) in responses.into_iter().enumerate() {
             let Ok(Ok((mut stream, _))) =
                 tokio::time::timeout(Duration::from_secs(3), listener.accept()).await
             else {
                 break;
             };
             let _ = read_http_request(&mut stream).await;
+            if idx == 2 {
+                // Simulate disk mutation produced by cmd1 before the second read_file runs.
+                fs::write(&file_for_server, "v2\n").expect("mutate file after failing command");
+            }
             let _ = stream.write_all(&http_sse_response(&sse)).await;
             let _ = stream.flush().await;
         }
@@ -580,7 +585,7 @@ async fn agent_maps_nonzero_command_to_failed_invalidates_read_cache_and_reports
     assert_eq!(tool_events[0].1, ToolExecutionStatus::Completed);
     assert!(tool_events[0].2.contains("v1"));
     assert_eq!(tool_events[1].1, ToolExecutionStatus::Failed);
-    assert!(tool_events[1].2.contains("cmd failed"));
+    assert!(tool_events[1].2.contains("missing_cmd_failed.txt"));
     assert_eq!(tool_events[2].1, ToolExecutionStatus::Completed);
     assert!(tool_events[2].2.contains("v2"), "run_command must invalidate read cache");
 }

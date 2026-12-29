@@ -1,17 +1,89 @@
 use std::ffi::OsString;
+use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
+
+use sha2::{Digest as DigestTrait, Sha256};
 
 pub mod checkpoint;
 pub mod policy;
+pub mod spawn;
+pub mod system_impact;
 pub mod write_lock;
 
 pub use checkpoint::{
-    CheckpointError, CheckpointManager, FileReceipt, FileReceiptEntry, UndoReport, list_receipts,
-    record_after_write, sha256_hex, snapshot_before_write, undo_checkpoint,
-    undo_checkpoint_checked,
+    CheckpointError, CheckpointManager, FileReceipt, FileReceiptEntry, ReplyRef, UndoGuardError,
+    UndoReport, UndoTarget, list_receipts, recheck_undo, record_after_write,
+    record_after_write_checked, sha256_hex, snapshot_before_write,
+    snapshot_before_write_in_change_set, undo_checkpoint, undo_checkpoint_checked,
+    undo_target_checked,
 };
-pub use policy::{ApprovalDecision, SessionGrants, ToolKind, evaluate_tool_policy};
+pub use policy::{
+    ApprovalDecision, EXTENDED_PC_IDLE_SECS, EXTENDED_PC_MAX_SECS, LiveGrantsCommitGuard,
+    LiveGrantsController, LiveGrantsGuard, SessionGrants, ToolKind, TrustLevel,
+    WORKSPACE_AUTO_MAX_FILES, WORKSPACE_AUTO_MAX_SNAPSHOT_BYTES, WORKSPACE_AUTO_MAX_WRITTEN_BYTES,
+    WorkspaceAutoBudget, evaluate_tool_policy, evaluate_tool_policy_at,
+};
+pub(crate) use spawn::{ApprovalRegistry, prepare_spawn, spawn_authorized};
+pub use spawn::{
+    ApprovalId, ApprovalKind, ApprovalReply, ApprovalView, PrepareRequest, PreparedSpawn,
+    SPAWN_POLICY_REV, SpawnError, SpawnPermit, env_digest, minimal_safe_env,
+    sanitize_approval_label, sanitize_approval_preview,
+};
+pub use system_impact::{
+    CommandSpec, Impact, ImpactError, RunPermit, Surface, SystemPermit, WINDOWS_UTF8_PRELUDE,
+    authorize_spawn, classify, command_binding,
+};
 pub use write_lock::{FolderId, PerFolderWriteLock, WriteLease, WriteLockError};
+
+/// Raw binary SHA-256 digest (32 bytes).
+pub type Digest = [u8; 32];
+
+/// Exact byte revision of a workspace file target.
+#[derive(Clone, Copy, Eq, PartialEq, PartialOrd, Ord, Hash, Debug)]
+pub enum Rev {
+    Missing,
+    Present(Digest),
+}
+
+/// Computes the binary SHA-256 digest of raw bytes.
+pub fn digest_bytes(bytes: &[u8]) -> Digest {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hasher.finalize().into()
+}
+
+/// Formats a binary SHA-256 digest as 64 lowercase hexadecimal characters.
+pub fn digest_to_hex(digest: &Digest) -> String {
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+/// Strictly parses a 64-character lowercase/uppercase hexadecimal SHA-256 digest.
+pub fn hex_to_digest(hex: &str) -> Option<Digest> {
+    if hex.len() != 64 || !hex.is_ascii() {
+        return None;
+    }
+    let bytes = hex.as_bytes();
+    let mut out = [0u8; 32];
+    for (idx, slot) in out.iter_mut().enumerate() {
+        let hi = decode_hex_nibble(bytes[idx * 2])?;
+        let lo = decode_hex_nibble(bytes[idx * 2 + 1])?;
+        *slot = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+fn decode_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
 
 /// Access-denied failure for paths escaping the workspace jail.
 #[derive(Debug, thiserror::Error)]

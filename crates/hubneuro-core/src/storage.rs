@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::security::redact_secrets;
 use crate::task_state::{CompletionStatus, TaskPhase, TaskStateRecord};
@@ -83,6 +83,17 @@ CREATE TABLE IF NOT EXISTS usage_events (
 CREATE INDEX IF NOT EXISTS idx_usage_events_created ON usage_events(created_at);
 "#;
 
+/// Metadata-only checkpoint entry (omits `content_blob`, `Phase 13F`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckpointMetaEntry {
+    pub checkpoint_id: i64,
+    pub undone: bool,
+    pub change_set_id: Option<String>,
+    pub rel_path: String,
+    pub existed_before: bool,
+    pub after_sha256: Option<String>,
+}
+
 /// Aggregated local token/cost usage across rolling 5h, UTC day, and UTC week windows.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct UsageWindowSummary {
@@ -91,20 +102,24 @@ pub struct UsageWindowSummary {
     pub five_hour_prompt_tokens: u64,
     pub five_hour_cached_tokens: u64,
     pub five_hour_cost_micro_usd: u64,
+    pub five_hour_unpriced_rows: u64,
     pub oldest_five_hour_ts: Option<i64>,
     pub today_requests: u64,
     pub today_tokens: u64,
     pub today_cost_micro_usd: u64,
+    pub today_unpriced_rows: u64,
     pub week_requests: u64,
     pub week_tokens: u64,
     pub week_prompt_tokens: u64,
     pub week_cached_tokens: u64,
     pub week_cost_micro_usd: u64,
+    pub week_unpriced_rows: u64,
     pub total_requests: u64,
     pub total_tokens: u64,
     pub total_prompt_tokens: u64,
     pub total_cached_tokens: u64,
     pub total_cost_micro_usd: u64,
+    pub total_unpriced_rows: u64,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -121,6 +136,14 @@ pub enum StorageError {
     InvalidCheckpointFile {
         rel_path: String,
         reason: &'static str,
+    },
+    #[error(
+        "post-write checkpoint update for #{checkpoint_id} `{rel_path}` affected {rows} row(s), expected 1"
+    )]
+    CheckpointUpdateMismatch {
+        checkpoint_id: i64,
+        rel_path: String,
+        rows: usize,
     },
 }
 
@@ -253,6 +276,24 @@ impl NewCheckpointFile {
 /// SQLite-backed state store using WAL and versioned migrations.
 pub struct Storage {
     conn: Connection,
+    db_path: Option<PathBuf>,
+}
+
+/// Cross-process dispatch gate guard. Intentionally `!Send` via `MutexGuard` and
+/// must be dropped strictly before any network `.await`.
+#[derive(Debug)]
+pub struct DispatchGuard {
+    _file: Option<std::fs::File>,
+    _mem_lock: Option<std::sync::MutexGuard<'static, ()>>,
+}
+
+fn dispatch_lock_path(db_path: &Path) -> PathBuf {
+    let mut name = db_path
+        .file_name()
+        .map(std::ffi::OsStr::to_os_string)
+        .unwrap_or_else(|| std::ffi::OsString::from("state.db"));
+    name.push(".dispatch.lock");
+    db_path.with_file_name(name)
 }
 
 impl Storage {
@@ -265,13 +306,34 @@ impl Storage {
             fs::create_dir_all(parent)?;
         }
         let conn = Connection::open(path)?;
-        Self::from_connection(conn, false)
+        Self::from_connection(conn, false, Some(path.to_path_buf()))
+    }
+
+    /// Opens an existing database strictly read-only without creating files,
+    /// changing journal mode, or applying migrations (`Phase 13E doctor`).
+    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self, StorageError> {
+        let path = path.as_ref();
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(path, flags)?;
+        conn.busy_timeout(Duration::from_secs(2))?;
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if version != SCHEMA_VERSION {
+            return Err(StorageError::UnsupportedSchemaVersion {
+                found: version,
+                supported: SCHEMA_VERSION,
+            });
+        }
+        Ok(Self {
+            conn,
+            db_path: Some(path.to_path_buf()),
+        })
     }
 
     /// Opens an in-memory database with the same schema as on-disk storage.
     pub fn in_memory() -> Result<Self, StorageError> {
         let conn = Connection::open_in_memory()?;
-        Self::from_connection(conn, true)
+        Self::from_connection(conn, true, None)
     }
 
     /// Default persistent database path: `<data_dir>/hubneuro/state.db`.
@@ -285,7 +347,11 @@ impl Storage {
         Self::open(path)
     }
 
-    fn from_connection(mut conn: Connection, in_memory: bool) -> Result<Self, StorageError> {
+    fn from_connection(
+        mut conn: Connection,
+        in_memory: bool,
+        db_path: Option<PathBuf>,
+    ) -> Result<Self, StorageError> {
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
         if !in_memory {
@@ -385,11 +451,96 @@ impl Storage {
         // Idempotent backfill protecting legacy pre-v7 local file listings from network replay.
         backfill_legacy_local_listings(&conn)?;
 
-        Ok(Self { conn })
+        Ok(Self { conn, db_path })
     }
 
     pub(crate) fn conn(&self) -> &Connection {
         &self.conn
+    }
+
+    /// Tries to acquire the cross-process dispatch gate without blocking.
+    pub fn try_acquire_dispatch_gate(&self) -> Result<Option<DispatchGuard>, StorageError> {
+        if let Some(db_path) = self.db_path.as_deref() {
+            let lock_path = dispatch_lock_path(db_path);
+            match fs::symlink_metadata(&lock_path) {
+                Ok(metadata) => {
+                    if metadata.file_type().is_symlink() {
+                        return Err(StorageError::Io(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "dispatch lock symlink blocked",
+                        )));
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(StorageError::Io(err)),
+            }
+
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&lock_path)?;
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+
+                let opened = file.metadata()?;
+                let path_meta = fs::symlink_metadata(&lock_path)?;
+                if path_meta.file_type().is_symlink()
+                    || opened.dev() != path_meta.dev()
+                    || opened.ino() != path_meta.ino()
+                {
+                    return Err(StorageError::Io(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "dispatch lock symlink blocked",
+                    )));
+                }
+            }
+
+            match file.try_lock() {
+                Ok(()) => Ok(Some(DispatchGuard {
+                    _file: Some(file),
+                    _mem_lock: None,
+                })),
+                Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+                Err(std::fs::TryLockError::Error(err)) => Err(StorageError::Io(err)),
+            }
+        } else {
+            static IN_MEMORY_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            match IN_MEMORY_GATE.try_lock() {
+                Ok(guard) => Ok(Some(DispatchGuard {
+                    _file: None,
+                    _mem_lock: Some(guard),
+                })),
+                Err(std::sync::TryLockError::WouldBlock) => Ok(None),
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => Ok(Some(DispatchGuard {
+                    _file: None,
+                    _mem_lock: Some(poisoned.into_inner()),
+                })),
+            }
+        }
+    }
+
+    /// Acquires the dispatch gate, polling every 5ms until `timeout` expires.
+    pub fn acquire_dispatch_gate(&self, timeout: Duration) -> Result<DispatchGuard, StorageError> {
+        let start = std::time::Instant::now();
+        let deadline = start.checked_add(timeout).unwrap_or(start);
+        loop {
+            if let Some(guard) = self.try_acquire_dispatch_gate()? {
+                return Ok(guard);
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return Err(StorageError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "dispatch gate timeout",
+                )));
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            std::thread::sleep(Duration::from_millis(5).min(remaining));
+        }
     }
 
     /// Reads `PRAGMA user_version`.
@@ -453,12 +604,55 @@ impl Storage {
             five_hour_prompt_tokens,
             five_hour_cached_tokens,
             five_hour_cost_micro_usd,
+            five_hour_unpriced_rows,
             oldest_five_hour_ts,
-        ): (i64, i64, i64, i64, i64, Option<i64>) = self.conn.query_row(
+        ): (i64, i64, i64, i64, i64, i64, Option<i64>) = self.conn.query_row(
             "SELECT COUNT(*), COALESCE(SUM(total_tokens), 0), COALESCE(SUM(prompt_tokens), 0), \
-             COALESCE(SUM(cached_tokens), 0), COALESCE(SUM(estimated_cost_micro_usd), 0), MIN(created_at) \
+             COALESCE(SUM(cached_tokens), 0), COALESCE(SUM(estimated_cost_micro_usd), 0), \
+             COALESCE(SUM(CASE WHEN estimated_cost_micro_usd = 0 THEN 1 ELSE 0 END), 0), \
+             MIN(created_at) \
              FROM usage_events WHERE created_at >= ?1",
             params![five_hour_cutoff],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                ))
+            },
+        )?;
+
+        let (
+            today_requests,
+            today_tokens,
+            today_cost_micro_usd,
+            today_unpriced_rows,
+        ): (i64, i64, i64, i64) = self.conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(total_tokens), 0), \
+             COALESCE(SUM(estimated_cost_micro_usd), 0), \
+             COALESCE(SUM(CASE WHEN estimated_cost_micro_usd = 0 THEN 1 ELSE 0 END), 0) \
+             FROM usage_events WHERE created_at >= ?1",
+            params![day_start],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?;
+
+        let (
+            week_requests,
+            week_tokens,
+            week_prompt_tokens,
+            week_cached_tokens,
+            week_cost_micro_usd,
+            week_unpriced_rows,
+        ): (i64, i64, i64, i64, i64, i64) = self.conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(total_tokens), 0), COALESCE(SUM(prompt_tokens), 0), \
+             COALESCE(SUM(cached_tokens), 0), COALESCE(SUM(estimated_cost_micro_usd), 0), \
+             COALESCE(SUM(CASE WHEN estimated_cost_micro_usd = 0 THEN 1 ELSE 0 END), 0) \
+             FROM usage_events WHERE created_at >= ?1",
+            params![week_start],
             |row| {
                 Ok((
                     row.get(0)?,
@@ -471,45 +665,17 @@ impl Storage {
             },
         )?;
 
-        let (today_requests, today_tokens, today_cost_micro_usd): (i64, i64, i64) =
-            self.conn.query_row(
-                "SELECT COUNT(*), COALESCE(SUM(total_tokens), 0), COALESCE(SUM(estimated_cost_micro_usd), 0) \
-                 FROM usage_events WHERE created_at >= ?1",
-                params![day_start],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )?;
-
-        let (
-            week_requests,
-            week_tokens,
-            week_prompt_tokens,
-            week_cached_tokens,
-            week_cost_micro_usd,
-        ): (i64, i64, i64, i64, i64) = self.conn.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(total_tokens), 0), COALESCE(SUM(prompt_tokens), 0), \
-             COALESCE(SUM(cached_tokens), 0), COALESCE(SUM(estimated_cost_micro_usd), 0) \
-             FROM usage_events WHERE created_at >= ?1",
-            params![week_start],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                ))
-            },
-        )?;
-
         let (
             total_requests,
             total_tokens,
             total_prompt_tokens,
             total_cached_tokens,
             total_cost_micro_usd,
-        ): (i64, i64, i64, i64, i64) = self.conn.query_row(
+            total_unpriced_rows,
+        ): (i64, i64, i64, i64, i64, i64) = self.conn.query_row(
             "SELECT COUNT(*), COALESCE(SUM(total_tokens), 0), COALESCE(SUM(prompt_tokens), 0), \
-             COALESCE(SUM(cached_tokens), 0), COALESCE(SUM(estimated_cost_micro_usd), 0) \
+             COALESCE(SUM(cached_tokens), 0), COALESCE(SUM(estimated_cost_micro_usd), 0), \
+             COALESCE(SUM(CASE WHEN estimated_cost_micro_usd = 0 THEN 1 ELSE 0 END), 0) \
              FROM usage_events",
             [],
             |row| {
@@ -519,6 +685,7 @@ impl Storage {
                     row.get(2)?,
                     row.get(3)?,
                     row.get(4)?,
+                    row.get(5)?,
                 ))
             },
         )?;
@@ -529,20 +696,24 @@ impl Storage {
             five_hour_prompt_tokens: five_hour_prompt_tokens.max(0) as u64,
             five_hour_cached_tokens: five_hour_cached_tokens.max(0) as u64,
             five_hour_cost_micro_usd: five_hour_cost_micro_usd.max(0) as u64,
+            five_hour_unpriced_rows: five_hour_unpriced_rows.max(0) as u64,
             oldest_five_hour_ts,
             today_requests: today_requests.max(0) as u64,
             today_tokens: today_tokens.max(0) as u64,
             today_cost_micro_usd: today_cost_micro_usd.max(0) as u64,
+            today_unpriced_rows: today_unpriced_rows.max(0) as u64,
             week_requests: week_requests.max(0) as u64,
             week_tokens: week_tokens.max(0) as u64,
             week_prompt_tokens: week_prompt_tokens.max(0) as u64,
             week_cached_tokens: week_cached_tokens.max(0) as u64,
             week_cost_micro_usd: week_cost_micro_usd.max(0) as u64,
+            week_unpriced_rows: week_unpriced_rows.max(0) as u64,
             total_requests: total_requests.max(0) as u64,
             total_tokens: total_tokens.max(0) as u64,
             total_prompt_tokens: total_prompt_tokens.max(0) as u64,
             total_cached_tokens: total_cached_tokens.max(0) as u64,
             total_cost_micro_usd: total_cost_micro_usd.max(0) as u64,
+            total_unpriced_rows: total_unpriced_rows.max(0) as u64,
         })
     }
 
@@ -771,15 +942,28 @@ impl Storage {
         summary: &str,
         files: &[NewCheckpointFile],
     ) -> Result<i64, StorageError> {
+        self.create_checkpoint_in_change_set(session_id, step_id, summary, None, files)
+    }
+
+    /// Writes a checkpoint, its optional `change_set_id`, and all file snapshots in one transaction
+    /// BEFORE any disk mutation occurs.
+    pub fn create_checkpoint_in_change_set(
+        &self,
+        session_id: i64,
+        step_id: i64,
+        summary: &str,
+        change_set_id: Option<&str>,
+        files: &[NewCheckpointFile],
+    ) -> Result<i64, StorageError> {
         validate_checkpoint_files(files)?;
         let summary = redact_secrets(summary);
         let now = now_unix();
 
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
-            "INSERT INTO checkpoints (session_id, step_id, summary, undone, created_at)
-             VALUES (?1, ?2, ?3, 0, ?4)",
-            params![session_id, step_id, summary, now],
+            "INSERT INTO checkpoints (session_id, step_id, summary, undone, change_set_id, created_at)
+             VALUES (?1, ?2, ?3, 0, ?4, ?5)",
+            params![session_id, step_id, summary, change_set_id, now],
         )?;
         let checkpoint_id = tx.last_insert_rowid();
         {
@@ -941,6 +1125,70 @@ impl Storage {
         Ok(())
     }
 
+    /// Stores a verified post-write hash and line counts, asserting exactly one row updated.
+    pub fn update_checkpoint_file_after_checked(
+        &self,
+        checkpoint_id: i64,
+        rel_path: &str,
+        after_sha256: &str,
+        lines_added: u32,
+        lines_removed: u32,
+    ) -> Result<(), StorageError> {
+        let changed = self.conn.execute(
+            "UPDATE checkpoint_files
+             SET after_sha256 = ?1, lines_added = ?2, lines_removed = ?3
+             WHERE checkpoint_id = ?4 AND rel_path = ?5",
+            params![
+                after_sha256,
+                i64::from(lines_added),
+                i64::from(lines_removed),
+                checkpoint_id,
+                rel_path
+            ],
+        )?;
+        if changed != 1 {
+            return Err(StorageError::CheckpointUpdateMismatch {
+                checkpoint_id,
+                rel_path: rel_path.to_owned(),
+                rows: changed,
+            });
+        }
+        Ok(())
+    }
+
+    /// Lists bounded checkpoint metadata without loading any `content_blob` payloads (`Phase 13F`).
+    pub fn list_checkpoint_metadata(
+        &self,
+        session_id: i64,
+        limit: usize,
+    ) -> Result<Vec<CheckpointMetaEntry>, StorageError> {
+        let cap = limit.min(500) as i64;
+        let mut stmt = self.conn.prepare(
+            "SELECT c.id, c.undone, c.change_set_id, f.rel_path, f.existed, f.after_sha256
+             FROM checkpoints c
+             JOIN checkpoint_files f ON f.checkpoint_id = c.id
+             WHERE c.session_id = ?1
+             ORDER BY c.id DESC, f.rel_path DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![session_id, cap], |row| {
+            Ok(CheckpointMetaEntry {
+                checkpoint_id: row.get(0)?,
+                undone: row.get::<_, i64>(1)? != 0,
+                change_set_id: row.get(2)?,
+                rel_path: row.get(3)?,
+                existed_before: row.get::<_, i64>(4)? != 0,
+                after_sha256: row.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        out.reverse();
+        Ok(out)
+    }
+
     /// Marks a checkpoint as undone; returns `true` only on the first call.
     pub fn mark_checkpoint_undone(&self, id: i64) -> Result<bool, StorageError> {
         let changed = self.conn.execute(
@@ -1023,6 +1271,18 @@ impl Storage {
         Ok(changed > 0)
     }
 
+    /// Runs a short synchronous SQLite transaction with IMMEDIATE serialization
+    /// against concurrent consent revoke, without any `.await` in the critical section.
+    pub(crate) fn with_read_transaction<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<T, StorageError>,
+    ) -> Result<T, StorageError> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let result = f(&tx)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
     /// Reads the stored consent record for a project skill or rule source.
     pub fn get_project_skill_consent(
         &self,
@@ -1056,6 +1316,7 @@ impl Storage {
         source: &str,
         content_sha256: &str,
     ) -> Result<(), StorageError> {
+        let _gate = self.acquire_dispatch_gate(Duration::from_secs(5))?;
         self.conn.execute(
             "INSERT INTO project_skill_consents (folder_id, source, content_sha256, granted_at)
              VALUES (?1, ?2, ?3, ?4)
@@ -1073,10 +1334,45 @@ impl Storage {
         folder_id: &str,
         source: &str,
     ) -> Result<bool, StorageError> {
+        let _gate = self.acquire_dispatch_gate(Duration::from_secs(5))?;
         let changed = self.conn.execute(
             "DELETE FROM project_skill_consents WHERE folder_id = ?1 AND source = ?2",
             params![folder_id, source],
         )?;
+        Ok(changed > 0)
+    }
+
+    /// Atomically revokes all consent keys belonging to a logical source under
+    /// `folder_id` in a single parameterized `DELETE` statement.
+    ///
+    /// Canonical project/user skill keys remove both `skill:v2:*:<id>` and
+    /// `skill:*:<id>` rows together. Historical non-canonical rows and documents
+    /// delete only their exact stored key without widening the match.
+    pub fn revoke_source(
+        &self,
+        folder_id: &str,
+        source: &str,
+    ) -> Result<bool, StorageError> {
+        let _gate = self.acquire_dispatch_gate(Duration::from_secs(5))?;
+        let trimmed = source.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+        let keys = crate::context::import::consent_source_keys_for_revoke(trimmed);
+        let changed = match keys.as_slice() {
+            [single] => self.conn.execute(
+                "DELETE FROM project_skill_consents WHERE folder_id = ?1 AND source = ?2",
+                params![folder_id, single],
+            )?,
+            [first, second] => self.conn.execute(
+                "DELETE FROM project_skill_consents WHERE folder_id = ?1 AND source IN (?2, ?3)",
+                params![folder_id, first, second],
+            )?,
+            [] => 0,
+            _ => {
+                return Err(StorageError::Sqlite(rusqlite::Error::InvalidQuery));
+            }
+        };
         Ok(changed > 0)
     }
 
@@ -2099,6 +2395,81 @@ mod tests {
         assert_eq!(task_states_exists, 0);
 
         drop(conn);
+        let _ = fs::remove_dir_all(path.parent().expect("db parent"));
+    }
+
+    #[test]
+    fn dispatch_gate_serializes_and_blocks_symlink() {
+        let memory = Storage::in_memory().expect("in memory");
+        let mut first = None;
+        for _ in 0..100 {
+            if let Some(guard) = memory
+                .try_acquire_dispatch_gate()
+                .expect("in-memory gate")
+            {
+                first = Some(guard);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let first = first.expect("acquire in-memory dispatch gate");
+        assert!(
+            memory
+                .try_acquire_dispatch_gate()
+                .expect("in-memory contention")
+                .is_none()
+        );
+        drop(first);
+        let mut released = false;
+        for _ in 0..100 {
+            if memory
+                .try_acquire_dispatch_gate()
+                .expect("in-memory reacquire")
+                .is_some()
+            {
+                released = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(released, "in-memory dispatch gate must be released");
+
+        let path = temp_db("dispatch-gate");
+        let storage = Storage::open(&path).expect("open gated storage");
+        let first = storage
+            .try_acquire_dispatch_gate()
+            .expect("file gate")
+            .expect("first file gate must succeed");
+        assert!(
+            storage
+                .try_acquire_dispatch_gate()
+                .expect("file contention")
+                .is_none()
+        );
+        drop(first);
+        let released = storage
+            .try_acquire_dispatch_gate()
+            .expect("file reacquire")
+            .is_some();
+        assert!(released, "file dispatch gate must be released after drop");
+
+        #[cfg(unix)]
+        {
+            let lock_path = dispatch_lock_path(&path);
+            let _ = fs::remove_file(&lock_path);
+            std::os::unix::fs::symlink(&path, &lock_path).expect("create lock symlink");
+            let err = storage
+                .try_acquire_dispatch_gate()
+                .expect_err("symlink lock must be rejected");
+            match err {
+                StorageError::Io(err) => {
+                    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+                }
+                other => panic!("expected permission denied, got {other:?}"),
+            }
+        }
+
+        drop(storage);
         let _ = fs::remove_dir_all(path.parent().expect("db parent"));
     }
 }

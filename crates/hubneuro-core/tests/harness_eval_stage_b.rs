@@ -87,7 +87,7 @@ fn http_sse_response(sse: &str) -> Vec<u8> {
 fn text_sse(text: &str) -> String {
     format!(
         "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
-        json!({"choices": [{"delta": {"content": text}}]}),
+        json!({"choices": [{"delta": {"content": text}, "finish_reason": "stop"}]}),
         json!({"choices": [], "usage": {"prompt_tokens": 40, "completion_tokens": 10, "total_tokens": 50}})
     )
 }
@@ -642,6 +642,8 @@ async fn agent_auto_verify_repairs_broken_json_to_verified_and_stops_partial_on_
                 verify_after_edits: true,
                 force_write_tools: false,
                 forced_skill_id: None,
+                disabled_skill_ids: Default::default(),
+                ..TurnOptions::default()
             },
             tx,
         )
@@ -721,6 +723,8 @@ async fn agent_auto_verify_repairs_broken_json_to_verified_and_stops_partial_on_
                 verify_after_edits: true,
                 force_write_tools: false,
                 forced_skill_id: None,
+                disabled_skill_ids: Default::default(),
+                ..TurnOptions::default()
             },
             tx,
         )
@@ -794,6 +798,8 @@ async fn prewalk_emits_plan_updated_without_forcing_model_switch_and_continuatio
             verify_after_edits: true,
             force_write_tools: false,
             forced_skill_id: None,
+            disabled_skill_ids: Default::default(),
+            ..TurnOptions::default()
         },
         tx,
     )
@@ -858,6 +864,8 @@ async fn prewalk_emits_plan_updated_without_forcing_model_switch_and_continuatio
             verify_after_edits: true,
             force_write_tools: true,
             forced_skill_id: None,
+            disabled_skill_ids: Default::default(),
+            ..TurnOptions::default()
         },
         tx2,
     )
@@ -877,13 +885,18 @@ async fn prewalk_emits_plan_updated_without_forcing_model_switch_and_continuatio
     assert!(tool_names.contains(&"apply_patch"));
 
     let msgs = reqs2[0]["messages"].as_array().expect("messages");
-    let joined_sys: String = msgs
+    assert_eq!(
+        msgs.iter().filter(|m| m["role"] == "system").count(),
+        1,
+        "continuation must have strictly one static system message"
+    );
+    let ctx_text: String = msgs
         .iter()
-        .filter(|m| m["role"] == "system")
+        .filter(|m| m["role"] == "user")
         .filter_map(|m| m["content"].as_str())
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(joined_sys.contains("Доделать b.json и c.json"));
+    assert!(ctx_text.contains("Доделать b.json и c.json"));
 
     // Also verify execute_tool_json_for_pack parses multi-edit + mode JSON cleanly.
     let tool_ctx = ToolContext::new(&jail, &storage, sid, 99, Profile::Code, &grants);

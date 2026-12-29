@@ -2,6 +2,9 @@
 
 use std::time::Instant;
 
+use hubneuro_core::diagnostics::KeyringOutcome;
+use hubneuro_core::gateway::service_code_from_gateway_error;
+use hubneuro_core::protocol::ServiceCode;
 use hubneuro_core::{
     AppConfig, DEFAULT_API_BASE_URL, GatewayError, KeyringWithFallback, RateLimitKind,
     TokenBudget, ToolKind, TurnStopReason, UndoReport, UserMode, get_api_key_for_endpoint,
@@ -17,6 +20,31 @@ pub enum AppShortcut {
     NewChat,
     ToggleSidebar,
     OpenFolder,
+}
+
+/// Strict Escape key layering: modal first, approval second, active turn third.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EscapeAction {
+    CloseModal,
+    DenyApproval,
+    StopGeneration,
+    None,
+}
+
+pub fn resolve_escape_action(
+    has_modal: bool,
+    has_approval: bool,
+    streaming: bool,
+) -> EscapeAction {
+    if has_modal {
+        EscapeAction::CloseModal
+    } else if has_approval {
+        EscapeAction::DenyApproval
+    } else if streaming {
+        EscapeAction::StopGeneration
+    } else {
+        EscapeAction::None
+    }
 }
 
 /// Maps keyboard events to beginner-friendly global shortcuts.
@@ -170,6 +198,7 @@ pub fn tool_action_label(tool_name: &str, kind: ToolKind) -> &'static str {
         "analyze_csv" => "Анализ таблицы",
         "list_dir" => "Список файлов",
         "project_map" => "Обзор структуры",
+        "system_snapshot" => "Проверка состояния ПК",
         "web_fetch" => "Загрузка веб-страницы",
         "glob" | "search_text" => "Поиск",
         _ => match kind {
@@ -250,6 +279,7 @@ pub enum ErrorBannerAction {
     UpdateKey,
     SwitchToDeepSeek,
     SwitchToEco,
+    RetryLast,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -277,6 +307,96 @@ pub fn build_gateway_error_banner(
     let clean_site = site_url
         .map(|u| u.trim().trim_end_matches('/'))
         .filter(|u| !u.is_empty());
+
+    match service_code_from_gateway_error(err) {
+        ServiceCode::HtmlInsteadOfApi => {
+            return GatewayErrorBanner {
+                tone: ErrorBannerTone::Danger,
+                title: "Вместо API получена веб-страница",
+                body: "Вместо ответа API сервер вернул веб-страницу. Проверьте адрес шлюза или прокси и попробуйте позже."
+                    .to_owned(),
+                primary_label: None,
+                primary_action: None,
+                link_label: None,
+                link_url: None,
+                is_rate_limit: false,
+            };
+        }
+        ServiceCode::QueueFull => {
+            let wait = match err {
+                GatewayError::RateLimited {
+                    retry_after_secs: Some(secs),
+                    ..
+                } => format!(" Повторите через {secs} с."),
+                _ => String::new(),
+            };
+            return GatewayErrorBanner {
+                tone: ErrorBannerTone::Warning,
+                title: "Очередь шлюза заполнена",
+                body: format!(
+                    "Сервер временно перегружен и не принял запрос. Подождите немного и попробуйте снова.{wait}"
+                ),
+                primary_label: None,
+                primary_action: None,
+                link_label: None,
+                link_url: None,
+                is_rate_limit: true,
+            };
+        }
+        ServiceCode::Paused => {
+            return GatewayErrorBanner {
+                tone: ErrorBannerTone::Warning,
+                title: "Сервис на паузе",
+                body: "Шлюз временно приостановлен. Повторите попытку позже — менять ключ не нужно."
+                    .to_owned(),
+                primary_label: None,
+                primary_action: None,
+                link_label: None,
+                link_url: None,
+                is_rate_limit: false,
+            };
+        }
+        ServiceCode::ClientNotAllowed => {
+            return GatewayErrorBanner {
+                tone: ErrorBannerTone::Danger,
+                title: "Клиент не разрешён",
+                body: "Шлюз отклонил эту версию или тип клиента. Обновите приложение — это не ошибка ключа."
+                    .to_owned(),
+                primary_label: None,
+                primary_action: None,
+                link_label: None,
+                link_url: None,
+                is_rate_limit: false,
+            };
+        }
+        ServiceCode::InvalidPrompt => {
+            return GatewayErrorBanner {
+                tone: ErrorBannerTone::Warning,
+                title: "Некорректный запрос",
+                body: "Сервер не смог обработать текст запроса. Проверьте вложения или сократите сообщение."
+                    .to_owned(),
+                primary_label: None,
+                primary_action: None,
+                link_label: None,
+                link_url: None,
+                is_rate_limit: false,
+            };
+        }
+        ServiceCode::ContextTooLong => {
+            return GatewayErrorBanner {
+                tone: ErrorBannerTone::Warning,
+                title: "Слишком большой контекст",
+                body: "Запрос вместе с историей и файлами превышает лимит модели. Начните новый чат или отключите лишние источники."
+                    .to_owned(),
+                primary_label: None,
+                primary_action: None,
+                link_label: None,
+                link_url: None,
+                is_rate_limit: false,
+            };
+        }
+        ServiceCode::Other => {}
+    }
 
     match err {
         GatewayError::Unauthorized => {
@@ -385,6 +505,37 @@ pub fn build_gateway_error_banner(
                 is_rate_limit: false,
             }
         }
+        GatewayError::MultiIp { .. } => GatewayErrorBanner {
+            tone: ErrorBannerTone::Danger,
+            title: "Доступ ограничен",
+            body: "Доступ ограничен из-за подключений с разных адресов. Проверьте, где используется ключ."
+                .to_owned(),
+            primary_label: None,
+            primary_action: None,
+            link_label: None,
+            link_url: None,
+            is_rate_limit: false,
+        },
+        GatewayError::ConnectionReset => GatewayErrorBanner {
+            tone: ErrorBannerTone::Danger,
+            title: "Соединение прервано",
+            body: "Соединение прервано. Ответ или списание не подтверждены.".to_owned(),
+            primary_label: Some("Повторить"),
+            primary_action: Some(ErrorBannerAction::RetryLast),
+            link_label: None,
+            link_url: None,
+            is_rate_limit: false,
+        },
+        GatewayError::Preflight(err) => GatewayErrorBanner {
+            tone: ErrorBannerTone::Warning,
+            title: "Запрос не отправлен",
+            body: err.user_message_ru(),
+            primary_label: None,
+            primary_action: None,
+            link_label: None,
+            link_url: None,
+            is_rate_limit: false,
+        },
         GatewayError::RateLimited {
             retry_after_secs,
             code,
@@ -472,8 +623,18 @@ pub fn build_gateway_error_banner(
             body: format!(
                 "Время ожидания ответа на стороне сервера истекло ({message}). Повторите запрос или сократите задачу."
             ),
-            primary_label: None,
-            primary_action: None,
+            primary_label: Some("Повторить"),
+            primary_action: Some(ErrorBannerAction::RetryLast),
+            link_label: None,
+            link_url: None,
+            is_rate_limit: false,
+        },
+        other @ GatewayError::Network(_) => GatewayErrorBanner {
+            tone: ErrorBannerTone::Danger,
+            title: "Не удалось выполнить запрос",
+            body: format_gateway_error(other, clean_bot),
+            primary_label: Some("Повторить"),
+            primary_action: Some(ErrorBannerAction::RetryLast),
             link_label: None,
             link_url: None,
             is_rate_limit: false,
@@ -492,6 +653,38 @@ pub fn build_gateway_error_banner(
 }
 
 pub fn format_gateway_error(err: &GatewayError, bot_url: Option<&str>) -> String {
+    match service_code_from_gateway_error(err) {
+        ServiceCode::HtmlInsteadOfApi => {
+            return "Вместо API получена веб-страница. Проверьте адрес шлюза или прокси и попробуйте позже."
+                .to_owned();
+        }
+        ServiceCode::QueueFull => {
+            let wait = match err {
+                GatewayError::RateLimited {
+                    retry_after_secs: Some(secs),
+                    ..
+                } => format!(" Повторите через {secs} с."),
+                _ => String::new(),
+            };
+            return format!(
+                "Очередь шлюза заполнена. Сервер временно перегружен и не принял запрос.{wait}"
+            );
+        }
+        ServiceCode::Paused => {
+            return "Сервис на паузе. Повторите попытку позже — менять ключ не нужно.".to_owned();
+        }
+        ServiceCode::ClientNotAllowed => {
+            return "Клиент не разрешён. Обновите приложение — это не ошибка ключа.".to_owned();
+        }
+        ServiceCode::InvalidPrompt => {
+            return "Некорректный запрос: сервер не смог обработать текст или вложения.".to_owned();
+        }
+        ServiceCode::ContextTooLong => {
+            return "Слишком большой контекст: начните новый чат или отключите лишние источники."
+                .to_owned();
+        }
+        ServiceCode::Other => {}
+    }
     match err {
         GatewayError::Unauthorized => match bot_url {
             Some(url) => format!(
@@ -513,6 +706,14 @@ pub fn format_gateway_error(err: &GatewayError, bot_url: Option<&str>) -> String
         GatewayError::TierRequired(message) => {
             format!("Для этого ключа модель или режим недоступны: {message}")
         }
+        GatewayError::MultiIp { .. } => {
+            "Доступ ограничен из-за подключений с разных адресов. Проверьте, где используется ключ."
+                .to_owned()
+        }
+        GatewayError::ConnectionReset => {
+            "Соединение прервано. Ответ или списание не подтверждены.".to_owned()
+        }
+        GatewayError::Preflight(err) => err.user_message_ru(),
         GatewayError::RateLimited {
             retry_after_secs,
             code,
@@ -558,7 +759,12 @@ pub fn format_gateway_error(err: &GatewayError, bot_url: Option<&str>) -> String
         }
         GatewayError::Network(message) => {
             let lower = message.to_ascii_lowercase();
-            if lower.contains("dns") || lower.contains("resolve") || lower.contains("lookup") {
+            if lower.contains("unrecognized_stream_format")
+                || lower.contains("stream ended unexpectedly")
+            {
+                "Сервер оборвал ответ или прислал пустой/неожиданный формат. Нажмите «Повторить»."
+                    .to_owned()
+            } else if lower.contains("dns") || lower.contains("resolve") || lower.contains("lookup") {
                 "Нет связи с сервером: не удалось найти адрес. Проверьте интернет или VPN."
                     .to_owned()
             } else if lower.contains("timeout") || lower.contains("timed out") || lower.contains("время") {
@@ -571,26 +777,100 @@ pub fn format_gateway_error(err: &GatewayError, bot_url: Option<&str>) -> String
     }
 }
 
-pub fn load_initial_config() -> AppConfig {
-    let mut config = match AppConfig::load() {
-        Ok(config) => config,
-        Err(err) => {
-            tracing::warn!(%err, "failed to load config; using defaults");
-            AppConfig::default()
-        }
-    };
-    if let Some(store) = KeyringWithFallback::default_store() {
-        match get_api_key_for_endpoint(&store, &config.api_base_url) {
-            Ok(Some(secret)) if !secret.is_empty() => {
-                config.api_key = secret;
+#[derive(Debug, Clone)]
+pub struct KeyringLookupResult {
+    pub secret: Option<hubneuro_core::SecretString>,
+    pub outcome: KeyringOutcome,
+    pub elapsed_ms: u64,
+    pub worker_busy: bool,
+}
+
+impl KeyringLookupResult {
+    pub fn status_message_ru(&self) -> Option<&'static str> {
+        match self.outcome {
+            KeyringOutcome::Timeout | KeyringOutcome::Busy => {
+                Some("Системное хранилище временно недоступно. Ключ можно ввести вручную.")
             }
-            Ok(_) => {}
-            Err(err) => {
-                tracing::warn!(%err, "keyring lookup failed; using configured key fallback");
-            }
+            _ => None,
         }
     }
-    config
+}
+
+pub fn load_initial_config_with_diag() -> (AppConfig, KeyringLookupResult) {
+    let mut config = AppConfig::load().unwrap_or_else(|_| AppConfig::default());
+    let endpoint = config.api_base_url.clone();
+    let result = lookup_keyring_with_timeout(&endpoint, std::time::Duration::from_millis(1500));
+    if let Some(secret) = result.secret.clone() {
+        config.api_key = secret;
+    }
+    (config, result)
+}
+
+#[allow(dead_code)]
+pub fn load_initial_config() -> AppConfig {
+    load_initial_config_with_diag().0
+}
+
+pub fn lookup_keyring_with_timeout(
+    endpoint: &str,
+    timeout: std::time::Duration,
+) -> KeyringLookupResult {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+    struct InFlightGuard(&'static AtomicBool);
+    impl Drop for InFlightGuard {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+
+    let started = Instant::now();
+    let finish = |secret: Option<hubneuro_core::SecretString>,
+                  outcome: KeyringOutcome,
+                  worker_busy: bool| {
+        KeyringLookupResult {
+            secret,
+            outcome,
+            elapsed_ms: started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+            worker_busy,
+        }
+    };
+
+    if IN_FLIGHT
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return finish(None, KeyringOutcome::Busy, true);
+    }
+    let endpoint = endpoint.to_owned();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let spawned = std::thread::Builder::new()
+        .name("hubneuro-keyring-init".to_owned())
+        .spawn(move || {
+            let _guard = InFlightGuard(&IN_FLIGHT);
+            let result = KeyringWithFallback::default_store().map(|store| {
+                get_api_key_for_endpoint(&store, &endpoint)
+            });
+            let _ = tx.send(result);
+        });
+    if spawned.is_err() {
+        IN_FLIGHT.store(false, Ordering::Release);
+        return finish(None, KeyringOutcome::SpawnFailed, false);
+    }
+    match rx.recv_timeout(timeout) {
+        Ok(Some(Ok(Some(secret)))) if !secret.is_empty() => {
+            finish(Some(secret), KeyringOutcome::Ok, false)
+        }
+        Ok(Some(Ok(_))) | Ok(None) => finish(None, KeyringOutcome::Empty, false),
+        Ok(Some(Err(_))) => finish(None, KeyringOutcome::Error, false),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            finish(None, KeyringOutcome::Timeout, true)
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            finish(None, KeyringOutcome::WorkerExited, false)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -762,8 +1042,69 @@ mod tests {
             site,
         );
         assert!(!b_net.is_rate_limit);
-        assert_eq!(b_net.primary_action, None);
+        assert_eq!(b_net.primary_action, Some(ErrorBannerAction::RetryLast));
         assert!(b_net.body.contains("вовремя"));
+
+        let b_stream = build_gateway_error_banner(
+            &GatewayError::Network(
+                "stream ended unexpectedly: unrecognized_stream_format".to_owned(),
+            ),
+            bot,
+            site,
+        );
+        assert!(b_stream.body.contains("оборвал ответ"));
+        assert!(!b_stream.body.contains("VPN"));
+        assert_eq!(b_stream.primary_action, Some(ErrorBannerAction::RetryLast));
+    }
+
+    #[test]
+    fn service_code_banners_are_distinct_and_do_not_blame_key_for_client_block() {
+        let html_err = GatewayError::Upstream(200, "html_instead_of_api".to_owned());
+        assert_eq!(
+            build_gateway_error_banner(&html_err, None, None).title,
+            "Вместо API получена веб-страница"
+        );
+        let queue_err = GatewayError::RateLimited {
+            retry_after_secs: Some(12),
+            code: Some("gateway_queue_full".to_owned()),
+            message: "gateway_queue_full".to_owned(),
+            quota_headers: None,
+        };
+        let queue_banner = build_gateway_error_banner(&queue_err, None, None);
+        assert_eq!(queue_banner.title, "Очередь шлюза заполнена");
+        assert!(queue_banner.body.contains("12 с."));
+
+        let paused_err = GatewayError::Forbidden {
+            code: Some("service_paused".to_owned()),
+            message: "service_paused".to_owned(),
+            quota_headers: None,
+        };
+        assert_eq!(
+            build_gateway_error_banner(&paused_err, None, None).title,
+            "Сервис на паузе"
+        );
+
+        let client_err = GatewayError::Forbidden {
+            code: Some("client_not_allowed".to_owned()),
+            message: "client_not_allowed".to_owned(),
+            quota_headers: None,
+        };
+        let client_banner = build_gateway_error_banner(&client_err, None, None);
+        assert_eq!(client_banner.title, "Клиент не разрешён");
+        assert!(!client_banner.body.contains("неверный ключ"));
+        assert!(client_banner.body.contains("не ошибка ключа"));
+
+        let prompt_err = GatewayError::Upstream(400, "invalid_prompt".to_owned());
+        assert_eq!(
+            build_gateway_error_banner(&prompt_err, None, None).title,
+            "Некорректный запрос"
+        );
+
+        let ctx_err = GatewayError::Upstream(400, "context_length_exceeded".to_owned());
+        assert_eq!(
+            build_gateway_error_banner(&ctx_err, None, None).title,
+            "Слишком большой контекст"
+        );
     }
 
     #[test]
@@ -841,5 +1182,14 @@ mod tests {
             select_default_model_for_endpoint("local-qwen", &[], false),
             "local-qwen"
         );
+    }
+
+    #[test]
+    fn escape_layering_closes_modal_then_denies_approval_then_stops_turn() {
+        assert_eq!(resolve_escape_action(true, true, true), EscapeAction::CloseModal);
+        assert_eq!(resolve_escape_action(true, false, false), EscapeAction::CloseModal);
+        assert_eq!(resolve_escape_action(false, true, true), EscapeAction::DenyApproval);
+        assert_eq!(resolve_escape_action(false, false, true), EscapeAction::StopGeneration);
+        assert_eq!(resolve_escape_action(false, false, false), EscapeAction::None);
     }
 }

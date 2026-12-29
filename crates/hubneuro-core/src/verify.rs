@@ -3,19 +3,549 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 use crate::profiles::Profile;
 use crate::security::{
-    ApprovalDecision, SessionGrants, ToolKind, WorkspaceJail, evaluate_tool_policy, redact_secrets,
-    sha256_hex,
+    ApprovalDecision, Digest, Rev, SessionGrants, ToolKind, WorkspaceJail, digest_bytes,
+    evaluate_tool_policy, redact_secrets, sha256_hex,
 };
 use crate::storage::Storage;
 use crate::tools::{Cancellation, ToolContext, ToolError, ToolOutcome, run_command};
 
+pub mod golden;
+pub mod mocktrap;
+
+pub use golden::{
+    ArtifactWarning, Comparator, GoldenCase, ReplayError, SAFE_TAPE_VERSION, SafeTape, TapeEvent,
+    compare_bytes, replay, review_new_files,
+};
+pub use mocktrap::{
+    ReviewError, TestFinding, TestLanguage, TestRisk, blocks_verified, compare_tests,
+};
+
 const MAX_NATIVE_VERIFY_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_DIAGNOSTIC_CHARS: usize = 1_500;
 const AUTO_VERIFY_TIMEOUT_SECS: u64 = 60;
+
+/// Exact latest file revision expected to be covered by verification.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TargetRev {
+    pub rel: PathBuf,
+    pub expected: Rev,
+    pub checkpoint_id: i64,
+}
+
+/// Verification property evaluated against a target file revision.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Property {
+    JsonSyntax,
+    TomlSyntax,
+    CsvStructure,
+    HtmlStructure,
+    PythonSyntax,
+    JavaScriptSyntax,
+    RustTarget(String),
+    Golden(Digest),
+}
+
+impl Property {
+    pub fn label_ru(&self) -> &'static str {
+        match self {
+            Self::JsonSyntax => "синтаксис JSON",
+            Self::TomlSyntax => "синтаксис TOML",
+            Self::CsvStructure => "структура CSV",
+            Self::HtmlStructure => "структура HTML",
+            Self::PythonSyntax => "синтаксис Python",
+            Self::JavaScriptSyntax => "синтаксис JS",
+            Self::RustTarget(_) => "сборка Rust",
+            Self::Golden(_) => "эталонная сумма",
+        }
+    }
+}
+
+/// Explicit reason a target file could not be verified completely.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Gap {
+    Unsupported,
+    TooLarge,
+    Unreadable,
+    Unapproved,
+    Stale,
+    NoScope,
+    Timeout,
+    Cancelled,
+    MissingEvidence,
+}
+
+/// Result of checking one target file property.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Finding {
+    Pass,
+    Fail { signature: Digest, safe_diag: String },
+    Skip(Gap),
+}
+
+/// Byte-bound evidence record proving what was checked before and after verification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Evidence {
+    pub target: TargetRev,
+    pub before: Option<Rev>,
+    pub after: Option<Rev>,
+    pub property: Option<Property>,
+    pub finding: Finding,
+}
+
+/// Complete verification report across every modified target revision.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VerificationReport {
+    pub rows: Vec<Evidence>,
+    pub unknown_writes: bool,
+}
+
+/// Returns `true` strictly when every latest target revision is present,
+/// unchanged (`before == after == Some(expected)`), and passed with zero gaps,
+/// zero failures, and zero unknown writes.
+pub fn covers_latest(report: &VerificationReport, latest: &[TargetRev]) -> bool {
+    if latest.is_empty() || report.unknown_writes || report.rows.is_empty() {
+        return false;
+    }
+    let expected_keys: BTreeSet<(&Path, Rev, i64)> = latest
+        .iter()
+        .map(|t| (t.rel.as_path(), t.expected, t.checkpoint_id))
+        .collect();
+    if expected_keys.len() != latest.len() {
+        return false;
+    }
+    let mut covered_keys: BTreeSet<(&Path, Rev, i64)> = BTreeSet::new();
+    for row in &report.rows {
+        if row.property.is_none() || row.finding != Finding::Pass {
+            return false;
+        }
+        if row.before != Some(row.target.expected) || row.after != Some(row.target.expected) {
+            return false;
+        }
+        let key = (
+            row.target.rel.as_path(),
+            row.target.expected,
+            row.target.checkpoint_id,
+        );
+        if !expected_keys.contains(&key) {
+            return false;
+        }
+        covered_keys.insert(key);
+    }
+    covered_keys == expected_keys
+}
+
+/// Evaluates pre-edit vs post-edit test bytes via [`mocktrap::compare_tests`]
+/// and records [`Finding::Fail`] rows in `report` when any weakening,
+/// `NewIgnore`, `ConstantAssertion`, `EmptyBody`, `WeakerOracle`, or
+/// `NoObservedEffect` risk is detected (blocking [`covers_latest`] -> `Verified`).
+///
+/// Never deletes tests or rewrites baselines. Returns `true` when no blocking
+/// finding or parse error occurred.
+pub fn verify_test_integrity(
+    before: &[u8],
+    after: &[u8],
+    language: TestLanguage,
+    report: &mut VerificationReport,
+) -> bool {
+    let before_rev = Rev::Present(digest_bytes(before));
+    let after_rev = Rev::Present(digest_bytes(after));
+    let findings = match compare_tests(before, after, language) {
+        Ok(items) => items,
+        Err(err) => {
+            let sig = digest_bytes(format!("mocktrap_error:{err}").as_bytes());
+            report.rows.push(Evidence {
+                target: TargetRev {
+                    rel: PathBuf::from("tests"),
+                    expected: after_rev,
+                    checkpoint_id: 0,
+                },
+                before: Some(before_rev),
+                after: Some(after_rev),
+                property: None,
+                finding: Finding::Fail {
+                    signature: sig,
+                    safe_diag: redact_secrets(&format!("Ошибка проверки целостности тестов: {err}")),
+                },
+            });
+            return false;
+        }
+    };
+    if !blocks_verified(&findings) {
+        return true;
+    }
+    for finding in &findings {
+        if !blocks_verified(std::slice::from_ref(finding)) {
+            continue;
+        }
+        let rel_name = if finding.test_name.trim().is_empty() {
+            "tests".to_owned()
+        } else {
+            format!("tests/{}", finding.test_name.trim())
+        };
+        let sig = digest_bytes(
+            format!("mocktrap:{:?}:{}:{}", finding.risk, finding.test_name, finding.detail_ru)
+                .as_bytes(),
+        );
+        report.rows.push(Evidence {
+            target: TargetRev {
+                rel: PathBuf::from(rel_name),
+                expected: after_rev,
+                checkpoint_id: 0,
+            },
+            before: Some(before_rev),
+            after: Some(after_rev),
+            property: None,
+            finding: Finding::Fail {
+                signature: sig,
+                safe_diag: redact_secrets(&finding.detail_ru),
+            },
+        });
+    }
+    false
+}
+
+/// Evaluates every target revision individually, recording exact `before`/`after`
+/// byte revisions and marking any unsupported, oversized, unreadable, unapproved,
+/// stale, or cancelled target explicitly as `Finding::Skip(Gap)`.
+pub async fn verify_revisions(
+    ctx: &ToolContext<'_>,
+    targets: &[TargetRev],
+    cancellation: Option<&Cancellation>,
+) -> VerificationReport {
+    let mut rows = Vec::with_capacity(targets.len());
+    let mut unknown_writes = false;
+
+    for target in targets {
+        if cancellation.is_some_and(Cancellation::is_cancelled) {
+            rows.push(Evidence {
+                target: target.clone(),
+                before: None,
+                after: None,
+                property: None,
+                finding: Finding::Skip(Gap::Cancelled),
+            });
+            continue;
+        }
+
+        let Some(clean_rel) = normalize_safe_rel_path(&target.rel) else {
+            rows.push(Evidence {
+                target: target.clone(),
+                before: None,
+                after: None,
+                property: None,
+                finding: Finding::Skip(Gap::NoScope),
+            });
+            continue;
+        };
+        let rel_str = clean_rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/");
+        let resolved = match ctx.jail.resolve(&clean_rel) {
+            Ok(p) => p,
+            Err(_) => {
+                rows.push(Evidence {
+                    target: target.clone(),
+                    before: None,
+                    after: None,
+                    property: None,
+                    finding: Finding::Skip(Gap::NoScope),
+                });
+                continue;
+            }
+        };
+
+        let before = read_rev_checked(&resolved);
+        let Some(before_rev) = before else {
+            rows.push(Evidence {
+                target: target.clone(),
+                before: None,
+                after: None,
+                property: None,
+                finding: Finding::Skip(Gap::Unreadable),
+            });
+            continue;
+        };
+        if before_rev != target.expected {
+            rows.push(Evidence {
+                target: target.clone(),
+                before: Some(before_rev),
+                after: Some(before_rev),
+                property: None,
+                finding: Finding::Skip(Gap::Stale),
+            });
+            continue;
+        }
+
+        let ext = file_extension_lower(&rel_str);
+        let row = match ext.as_deref() {
+            Some("json" | "toml" | "csv" | "html" | "htm") => {
+                let property = match ext.as_deref() {
+                    Some("json") => Property::JsonSyntax,
+                    Some("toml") => Property::TomlSyntax,
+                    Some("csv") => Property::CsvStructure,
+                    _ => Property::HtmlStructure,
+                };
+                match fs::metadata(&resolved) {
+                    Ok(meta) if meta.is_file() && meta.len() > MAX_NATIVE_VERIFY_BYTES => Evidence {
+                        target: target.clone(),
+                        before: Some(before_rev),
+                        after: read_rev_checked(&resolved),
+                        property: Some(property),
+                        finding: Finding::Skip(Gap::TooLarge),
+                    },
+                    Ok(meta) if meta.is_file() => match fs::read(&resolved) {
+                        Ok(bytes) => {
+                            let read_rev = Rev::Present(digest_bytes(&bytes));
+                            let check_err = match ext.as_deref() {
+                                Some("json") => validate_json(&rel_str, &bytes).err(),
+                                Some("toml") => validate_toml(&rel_str, &bytes).err(),
+                                Some("csv") => validate_csv(&rel_str, &bytes).err(),
+                                _ => {
+                                    let issues = validate_html_assets(ctx.jail, &rel_str, &bytes);
+                                    (!issues.is_empty()).then(|| issues.join("\n"))
+                                }
+                            };
+                            let after = read_rev_checked(&resolved);
+                            let finding = if read_rev != target.expected
+                                || after != Some(target.expected)
+                            {
+                                Finding::Skip(Gap::Stale)
+                            } else if let Some(err) = check_err {
+                                let safe_diag = compact_diag(&redact_secrets(&err));
+                                Finding::Fail {
+                                    signature: digest_bytes(safe_diag.as_bytes()),
+                                    safe_diag,
+                                }
+                            } else {
+                                Finding::Pass
+                            };
+                            Evidence {
+                                target: target.clone(),
+                                before: Some(before_rev),
+                                after,
+                                property: Some(property),
+                                finding,
+                            }
+                        }
+                        Err(_) => Evidence {
+                            target: target.clone(),
+                            before: None,
+                            after: None,
+                            property: Some(property),
+                            finding: Finding::Skip(Gap::Unreadable),
+                        },
+                    },
+                    _ => Evidence {
+                        target: target.clone(),
+                        before: None,
+                        after: None,
+                        property: Some(property),
+                        finding: Finding::Skip(Gap::Unreadable),
+                    },
+                }
+            }
+            Some("py") => {
+                let bin = if cfg!(windows) { "python" } else { "python3" };
+                let cmd = format!("{bin} -m py_compile {}", quote_arg(&rel_str));
+                let (ev, wrote_unknown) = run_shell_revision_check(
+                    ctx,
+                    target,
+                    &resolved,
+                    before_rev,
+                    Property::PythonSyntax,
+                    &cmd,
+                    cancellation,
+                )
+                .await;
+                unknown_writes |= wrote_unknown;
+                ev
+            }
+            Some("js" | "mjs") => {
+                let cmd = format!("node --check {}", quote_arg(&rel_str));
+                let (ev, wrote_unknown) = run_shell_revision_check(
+                    ctx,
+                    target,
+                    &resolved,
+                    before_rev,
+                    Property::JavaScriptSyntax,
+                    &cmd,
+                    cancellation,
+                )
+                .await;
+                unknown_writes |= wrote_unknown;
+                ev
+            }
+            Some("rs") => {
+                if !ctx.jail.root().join("Cargo.toml").is_file() {
+                    Evidence {
+                        target: target.clone(),
+                        before: Some(before_rev),
+                        after: Some(before_rev),
+                        property: None,
+                        finding: Finding::Skip(Gap::NoScope),
+                    }
+                } else {
+                    let cmd = "cargo check --quiet";
+                    let (ev, wrote_unknown) = run_shell_revision_check(
+                        ctx,
+                        target,
+                        &resolved,
+                        before_rev,
+                        Property::RustTarget(cmd.to_owned()),
+                        cmd,
+                        cancellation,
+                    )
+                    .await;
+                    unknown_writes |= wrote_unknown;
+                    ev
+                }
+            }
+            _ => Evidence {
+                target: target.clone(),
+                before: Some(before_rev),
+                after: Some(before_rev),
+                property: None,
+                finding: Finding::Skip(Gap::Unsupported),
+            },
+        };
+        rows.push(row);
+    }
+
+    VerificationReport {
+        rows,
+        unknown_writes,
+    }
+}
+
+async fn run_shell_revision_check(
+    ctx: &ToolContext<'_>,
+    target: &TargetRev,
+    resolved: &Path,
+    before_rev: Rev,
+    property: Property,
+    cmd: &str,
+    cancellation: Option<&Cancellation>,
+) -> (Evidence, bool) {
+    let decision = evaluate_tool_policy(ToolKind::Shell, cmd, ctx.grants);
+    if decision != ApprovalDecision::Allow {
+        return (
+            Evidence {
+                target: target.clone(),
+                before: Some(before_rev),
+                after: read_rev_checked(resolved),
+                property: Some(property),
+                finding: Finding::Skip(Gap::Unapproved),
+            },
+            false,
+        );
+    }
+
+    match run_command(ctx, cmd, Some(AUTO_VERIFY_TIMEOUT_SECS), cancellation).await {
+        Ok(ToolOutcome::Completed(output)) => {
+            let after = read_rev_checked(resolved);
+            let modified = after != Some(target.expected);
+            let finding = if modified {
+                Finding::Skip(Gap::Stale)
+            } else if !output.failed {
+                Finding::Pass
+            } else {
+                let safe_diag = compact_diag(&redact_secrets(&output.text));
+                Finding::Fail {
+                    signature: digest_bytes(safe_diag.as_bytes()),
+                    safe_diag,
+                }
+            };
+            (
+                Evidence {
+                    target: target.clone(),
+                    before: Some(before_rev),
+                    after,
+                    property: Some(property),
+                    finding,
+                },
+                modified,
+            )
+        }
+        Ok(ToolOutcome::ApprovalRequired(_)) => (
+            Evidence {
+                target: target.clone(),
+                before: Some(before_rev),
+                after: read_rev_checked(resolved),
+                property: Some(property),
+                finding: Finding::Skip(Gap::Unapproved),
+            },
+            false,
+        ),
+        Err(ToolError::CommandCancelled) => (
+            Evidence {
+                target: target.clone(),
+                before: Some(before_rev),
+                after: read_rev_checked(resolved),
+                property: Some(property),
+                finding: Finding::Skip(Gap::Cancelled),
+            },
+            false,
+        ),
+        Err(ToolError::CommandTimeout(_)) => (
+            Evidence {
+                target: target.clone(),
+                before: Some(before_rev),
+                after: read_rev_checked(resolved),
+                property: Some(property),
+                finding: Finding::Skip(Gap::Timeout),
+            },
+            false,
+        ),
+        Err(err) => {
+            let safe_diag = compact_diag(&redact_secrets(&err.to_string()));
+            let after = read_rev_checked(resolved);
+            let modified = after != Some(target.expected);
+            (
+                Evidence {
+                    target: target.clone(),
+                    before: Some(before_rev),
+                    after,
+                    property: Some(property),
+                    finding: Finding::Fail {
+                        signature: digest_bytes(safe_diag.as_bytes()),
+                        safe_diag,
+                    },
+                },
+                modified,
+            )
+        }
+    }
+}
+
+fn read_rev_checked(path: &Path) -> Option<Rev> {
+    match fs::read(path) {
+        Ok(bytes) => Some(Rev::Present(digest_bytes(&bytes))),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(Rev::Missing),
+        Err(_) => None,
+    }
+}
+
+pub fn normalize_safe_rel_path(path: &Path) -> Option<PathBuf> {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(part) => out.push(part),
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    if out.as_os_str().is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
 
 /// Outcome of verifying files changed during an agent turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1421,5 +1951,56 @@ name = "second"
         assert!(validate_csv("semi.csv", b"a;b;c\n1;2;3\n").is_ok());
         assert!(validate_csv("bad_cols.csv", b"a,b\n1,2,3\n").is_err());
         assert!(validate_csv("bad_quote.csv", b"a,b\n\"unclosed,2\n").is_err());
+    }
+
+    #[test]
+    fn normalize_safe_rel_path_handles_curdir_and_rejects_parent() {
+        assert_eq!(
+            normalize_safe_rel_path(Path::new("./src/main.rs")),
+            Some(PathBuf::from("src/main.rs"))
+        );
+        assert_eq!(
+            normalize_safe_rel_path(Path::new(".hidden")),
+            Some(PathBuf::from(".hidden"))
+        );
+        assert_eq!(normalize_safe_rel_path(Path::new("../escape")), None);
+        assert_eq!(normalize_safe_rel_path(Path::new("/abs/path")), None);
+    }
+
+    #[test]
+    fn verify_test_integrity_blocks_covers_latest_on_weakened_tests() {
+        let before = br#"
+#[test]
+fn adds_correctly() {
+    assert_eq!(2 + 2, 4);
+}
+"#;
+        let after_weakened = br#"
+#[test]
+#[ignore]
+fn adds_correctly() {
+    assert!(true);
+}
+"#;
+        let mut report = VerificationReport::default();
+        let ok = verify_test_integrity(before, after_weakened, TestLanguage::Rust, &mut report);
+        assert!(!ok, "weakened/ignored test must fail integrity check");
+        assert!(
+            report
+                .rows
+                .iter()
+                .any(|row| matches!(row.finding, Finding::Fail { .. }))
+        );
+        let latest = vec![TargetRev {
+            rel: PathBuf::from("tests/math.rs"),
+            expected: Rev::Present(digest_bytes(after_weakened)),
+            checkpoint_id: 1,
+        }];
+        assert!(!covers_latest(&report, &latest));
+
+        // Clean edit returns true and does not inject a fake Pass row.
+        let mut clean_report = VerificationReport::default();
+        assert!(verify_test_integrity(before, before, TestLanguage::Rust, &mut clean_report));
+        assert!(clean_report.rows.is_empty());
     }
 }

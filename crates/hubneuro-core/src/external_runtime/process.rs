@@ -365,9 +365,30 @@ impl SupervisedProcess {
             })
     }
 
-    /// Closes the child's `stdin` pipe (EOF), required by `NdjsonOneShot`.
+    /// Sends one newline-terminated UTF-8 frame with a bounded timeout.
+    pub async fn send_line_with_timeout(
+        &self,
+        line: impl Into<String>,
+        timeout: Duration,
+    ) -> Result<(), ExternalRuntimeError> {
+        match tokio::time::timeout(timeout, self.stdin_tx.send(StdinCommand::Line(line.into()))).await
+        {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) => Err(ExternalRuntimeError::ProcessExited {
+                code: None,
+                stderr_tail: self.stderr_snapshot(),
+            }),
+            Err(_) => Err(ExternalRuntimeError::Timeout),
+        }
+    }
+
+    /// Closes the child's `stdin` pipe (EOF), bounded so a stuck child cannot hang shutdown.
     pub async fn close_stdin(&self) -> Result<(), ExternalRuntimeError> {
-        let _ = self.stdin_tx.send(StdinCommand::Close).await;
+        let _ = tokio::time::timeout(
+            Duration::from_millis(250),
+            self.stdin_tx.send(StdinCommand::Close),
+        )
+        .await;
         Ok(())
     }
 
@@ -637,12 +658,7 @@ async fn run_stdin_writer(
 
 async fn wait_for_cancel(cancellation: Option<&Cancellation>) {
     if let Some(cancel) = cancellation {
-        loop {
-            if cancel.is_cancelled() {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(15)).await;
-        }
+        cancel.cancelled().await;
     } else {
         std::future::pending::<()>().await;
     }

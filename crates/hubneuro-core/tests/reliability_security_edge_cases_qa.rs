@@ -18,6 +18,153 @@ use hubneuro_core::{
 use reqwest::dns::Resolve;
 use tokio::sync::mpsc;
 
+async fn authorized_stream_chat(
+    client: &GatewayClient,
+    request: &ChatRequest,
+) -> Result<
+    std::pin::Pin<
+        Box<
+            dyn futures_util::Stream<Item = Result<hubneuro_core::ChatEvent, GatewayError>> + Send,
+        >,
+    >,
+    GatewayError,
+> {
+    use hubneuro_core::ChatEvent;
+    use hubneuro_core::context::cost::{Bucket, Count, ProtectedReason, SourceOwnerKey};
+    use hubneuro_core::gateway::{ChatAttemptEvent, next_chat_attempt_event};
+    use hubneuro_core::ledger::{Owner, Tokens, TurnBudgets};
+    use hubneuro_core::protocol::Api;
+    use hubneuro_core::protocol::request::{
+        MessageSpanSource, PrepareChatParams, authorize, build_live_stamp,
+        prepare_chat_with_sources, route_for_base_url, schemas_digest, serialize_chat_request,
+    };
+    use hubneuro_core::runtime::accounting::TurnAccounting;
+    use hubneuro_core::security::digest_bytes;
+
+    let route = route_for_base_url(client.base_url(), &request.model, Api::ChatCompletions)
+        .map_err(|e| GatewayError::Network(e.to_string()))?;
+    let sources: Vec<MessageSpanSource> = request
+        .messages
+        .iter()
+        .enumerate()
+        .map(|(idx, msg)| {
+            MessageSpanSource::plain(
+                msg.clone(),
+                SourceOwnerKey {
+                    kind: 9,
+                    scope: "test".to_owned(),
+                    id: format!("m{idx}"),
+                    revision: "1".to_owned(),
+                    occurrence: idx as u32,
+                },
+                Bucket::Request,
+                Some(ProtectedReason::RequestPayload),
+            )
+        })
+        .collect();
+    let prepared = prepare_chat_with_sources(PrepareChatParams {
+        route: route.clone(),
+        model: &request.model,
+        messages: &sources,
+        temperature: request.temperature,
+        max_tokens: request.max_tokens,
+        tools: request.tools.as_deref(),
+        draft_epoch: 1,
+        consent: digest_bytes(&[]),
+        folder_generation: 1,
+        input_count: Count::Estimate(Tokens(64)),
+        output_cap: request.max_tokens.map(|v| Tokens(u64::from(v))),
+        tariff: None,
+        quote_valid_until: Some(std::time::Instant::now() + Duration::from_secs(60)),
+    })
+    .map_err(|e| GatewayError::Network(e.to_string()))?;
+    let live_body =
+        serialize_chat_request(request).map_err(|e| GatewayError::Network(e.to_string()))?;
+    let live_schemas = schemas_digest(request.tools.as_deref())
+        .map_err(|e| GatewayError::Network(e.to_string()))?;
+    let live = build_live_stamp(
+        1,
+        &route,
+        digest_bytes(&[]),
+        live_schemas,
+        &live_body,
+        None,
+        1,
+        std::time::Instant::now(),
+    );
+    let authorized = authorize(prepared, &live).map_err(|e| GatewayError::Network(e.to_string()))?;
+    let mut accounting = TurnAccounting::new(1, std::sync::Arc::new(TurnBudgets::default()));
+    let charge = accounting
+        .next_charge_id(0)
+        .map_err(|e| GatewayError::Network(e.to_string()))?;
+    let reserved = accounting
+        .reserve(charge, Owner::Root, Tokens(512), None, None)
+        .map_err(|e| GatewayError::Network(e.to_string()))?;
+    let mut flight = accounting
+        .begin_io(reserved)
+        .map_err(|e| GatewayError::Network(e.to_string()))?;
+    let mut attempt = client.send_chat(authorized, &mut flight);
+    match next_chat_attempt_event(&mut attempt).await {
+        Some(ChatAttemptEvent::Failure(failure)) => Err(failure.error),
+        Some(ChatAttemptEvent::Head(_)) => Ok(Box::pin(futures_util::stream::unfold(
+            (attempt, flight, accounting),
+            |(mut attempt, flight, accounting)| async move {
+                let _ = (&flight, &accounting);
+                loop {
+                    match next_chat_attempt_event(&mut attempt).await {
+                        Some(ChatAttemptEvent::Head(_)) => {}
+                        Some(ChatAttemptEvent::Event(ev)) => {
+                            if matches!(
+                                ev,
+                                ChatEvent::RawUsage(_)
+                                    | ChatEvent::Terminal(_)
+                                    | ChatEvent::Progress
+                            ) {
+                                continue;
+                            }
+                            return Some((Ok(ev), (attempt, flight, accounting)));
+                        }
+                        Some(ChatAttemptEvent::Failure(failure)) => {
+                            return Some((Err(failure.error), (attempt, flight, accounting)));
+                        }
+                        None => return None,
+                    }
+                }
+            },
+        ))),
+        Some(ChatAttemptEvent::Event(first)) => Ok(Box::pin(futures_util::stream::unfold(
+            (attempt, Some(first), flight, accounting),
+            |(mut attempt, pending, flight, accounting)| async move {
+                let _ = (&flight, &accounting);
+                if let Some(ev) = pending {
+                    return Some((Ok(ev), (attempt, None, flight, accounting)));
+                }
+                loop {
+                    match next_chat_attempt_event(&mut attempt).await {
+                        Some(ChatAttemptEvent::Head(_)) => {}
+                        Some(ChatAttemptEvent::Event(ev)) => {
+                            if matches!(
+                                ev,
+                                ChatEvent::RawUsage(_)
+                                    | ChatEvent::Terminal(_)
+                                    | ChatEvent::Progress
+                            ) {
+                                continue;
+                            }
+                            return Some((Ok(ev), (attempt, None, flight, accounting)));
+                        }
+                        Some(ChatAttemptEvent::Failure(failure)) => {
+                            return Some((Err(failure.error), (attempt, None, flight, accounting)));
+                        }
+                        None => return None,
+                    }
+                }
+            },
+        ))),
+        None => Err(GatewayError::Network("empty attempt stream".to_owned())),
+    }
+}
+
 struct TempDir {
     path: PathBuf,
 }
@@ -239,12 +386,23 @@ async fn sse_truncation_mid_utf8_mid_json_and_incomplete_tool_call() {
     huge_body.resize(128 * 1024, b'x');
     huge_body.extend_from_slice(b"\"}}");
 
-    // 5. Absurdly huge Retry-After header must clamp cleanly without panic/overflow.
+    // 5. Absurdly huge Retry-After header must fail closed to Manual on Windows (FILETIME overflow)
+    //    and remain verbatim on Unix without panic/overflow.
     let huge_retry = http_response(
         "429 Too Many Requests",
         &[
             ("Content-Type", "application/json"),
             ("Retry-After", "999999999999"),
+        ],
+        br#"{"error":{"code":"rpm","message":"wait"}}"#,
+    );
+
+    // 6. Large Retry-After representable on all OSes (> u32::MAX) must not truncate.
+    let large_retry = http_response(
+        "429 Too Many Requests",
+        &[
+            ("Content-Type", "application/json"),
+            ("Retry-After", "4294967296"),
         ],
         br#"{"error":{"code":"rpm","message":"wait"}}"#,
     );
@@ -255,13 +413,14 @@ async fn sse_truncation_mid_utf8_mid_json_and_incomplete_tool_call() {
         http_response("200 OK", &[("Content-Type", "text/event-stream")], &partial_tool),
         http_response("500 Internal Server Error", &[("Content-Type", "application/json")], &huge_body),
         huge_retry,
+        large_retry,
     ]);
 
     let client = GatewayClient::new(server.base_url.clone(), custom_key).expect("client");
     let req = ChatRequest::new("deepseek", vec![ChatMessage::user("Привет")]);
 
     // Case 1: mid-UTF-8
-    let mut s1 = client.stream_chat(&req).await.expect("open stream 1");
+    let mut s1 = authorized_stream_chat(&client, &req).await.expect("open stream 1");
     let mut saw_err_1 = false;
     while let Some(ev) = next_chat_event(&mut s1).await {
         if let Err(err) = ev {
@@ -273,7 +432,7 @@ async fn sse_truncation_mid_utf8_mid_json_and_incomplete_tool_call() {
     assert!(saw_err_1, "truncated UTF-8 must produce a network error");
 
     // Case 2: mid-JSON
-    let mut s2 = client.stream_chat(&req).await.expect("open stream 2");
+    let mut s2 = authorized_stream_chat(&client, &req).await.expect("open stream 2");
     let mut saw_err_2 = false;
     while let Some(ev) = next_chat_event(&mut s2).await {
         if let Err(err) = ev {
@@ -285,7 +444,7 @@ async fn sse_truncation_mid_utf8_mid_json_and_incomplete_tool_call() {
     assert!(saw_err_2, "truncated JSON must produce a network error");
 
     // Case 3: partial tool call EOF without [DONE]
-    let mut s3 = client.stream_chat(&req).await.expect("open stream 3");
+    let mut s3 = authorized_stream_chat(&client, &req).await.expect("open stream 3");
     let mut saw_err_3 = false;
     while let Some(ev) = next_chat_event(&mut s3).await {
         if let Err(err) = ev {
@@ -297,7 +456,7 @@ async fn sse_truncation_mid_utf8_mid_json_and_incomplete_tool_call() {
     assert!(saw_err_3, "incomplete tool call at EOF must produce an error");
 
     // Case 4: oversized error body + exact custom key redaction
-    let err4 = client.stream_chat(&req).await.err().expect("500 must error");
+    let err4 = authorized_stream_chat(&client, &req).await.err().expect("500 must error");
     match err4 {
         GatewayError::Upstream(500, msg) => {
             assert!(!msg.contains(custom_key), "custom API key leaked: {msg}");
@@ -307,13 +466,28 @@ async fn sse_truncation_mid_utf8_mid_json_and_incomplete_tool_call() {
         other => panic!("expected Upstream(500, _), got {other:?}"),
     }
 
-    // Case 5: huge Retry-After is clamped
-    let err5 = client.stream_chat(&req).await.err().expect("429 must error");
+    // Case 5: huge Retry-After fails closed to Manual (None) on Windows FILETIME overflow,
+    // and is preserved verbatim on Unix without panic/overflow.
+    let err5 = authorized_stream_chat(&client, &req).await.err().expect("429 must error");
     match err5 {
         GatewayError::RateLimited {
             retry_after_secs, ..
         } => {
-            assert_eq!(retry_after_secs, Some(30 * 86_400));
+            #[cfg(windows)]
+            assert_eq!(retry_after_secs, None);
+            #[cfg(unix)]
+            assert_eq!(retry_after_secs, Some(999_999_999_999));
+        }
+        other => panic!("expected RateLimited, got {other:?}"),
+    }
+
+    // Case 6: large OS-representable Retry-After (> u32::MAX) is preserved verbatim on all OSes.
+    let err6 = authorized_stream_chat(&client, &req).await.err().expect("429 must error");
+    match err6 {
+        GatewayError::RateLimited {
+            retry_after_secs, ..
+        } => {
+            assert_eq!(retry_after_secs, Some(4_294_967_296));
         }
         other => panic!("expected RateLimited, got {other:?}"),
     }

@@ -67,6 +67,7 @@ pub enum TaskRoute {
     FileExplanation,
     CodeInvestigation,
     CodeEdit,
+    SystemMonitor,
     WebResearch,
 }
 
@@ -79,6 +80,7 @@ impl TaskRoute {
             TaskRoute::FileExplanation => "file_explanation",
             TaskRoute::CodeInvestigation => "code_investigation",
             TaskRoute::CodeEdit => "code_edit",
+            TaskRoute::SystemMonitor => "system_monitor",
             TaskRoute::WebResearch => "web_research",
         }
     }
@@ -97,8 +99,11 @@ pub fn detect_route(mode: UserMode, prompt: &str, has_workspace: bool) -> TaskRo
             return TaskRoute::Chat;
         }
         UserMode::Eco => {
+            let normalized = prompt.to_lowercase().replace('ё', "е");
+            if looks_like_system_monitor(&normalized) {
+                return TaskRoute::SystemMonitor;
+            }
             if has_workspace {
-                let normalized = prompt.to_lowercase();
                 if looks_like_file_list(&normalized) && !looks_like_explanation_request(&normalized)
                 {
                     return TaskRoute::FileList;
@@ -133,6 +138,9 @@ pub fn detect_route(mode: UserMode, prompt: &str, has_workspace: bool) -> TaskRo
     }
     if web_intent && !edit_intent && !continuation_intent {
         return TaskRoute::WebResearch;
+    }
+    if !negated && !edit_intent && !continuation_intent && looks_like_system_monitor(&normalized) {
+        return TaskRoute::SystemMonitor;
     }
     if has_workspace {
         if looks_like_file_list(&normalized) && !looks_like_explanation_request(&normalized) {
@@ -178,7 +186,8 @@ pub fn select_profile(
         TaskRoute::Chat
         | TaskRoute::FolderOverview
         | TaskRoute::FileList
-        | TaskRoute::FileExplanation => Profile::Eco,
+        | TaskRoute::FileExplanation
+        | TaskRoute::SystemMonitor => Profile::Eco,
     }
 }
 
@@ -253,6 +262,10 @@ fn looks_like_edit_intent(prompt: &str) -> bool {
         "переимен",
         "реализуй",
         "рефактор",
+        "выполни",
+        "выполнить план",
+        "следуй плану",
+        "проверяя результат",
         "создай",
         "обнови",
         "сделай сайт",
@@ -431,6 +444,66 @@ fn looks_like_web(prompt: &str) -> bool {
     prompt.contains("открой ") && !FILE_EXTS.iter().any(|ext| prompt.contains(ext))
 }
 
+fn looks_like_system_monitor(prompt: &str) -> bool {
+    const PHRASES: &[&str] = &[
+        "промонитор",
+        "мониторинг пк",
+        "мониторинг компа",
+        "мониторинг систем",
+        "почему лагает комп",
+        "почему лагает пк",
+        "почему тормозит комп",
+        "почему тормозит пк",
+        "почему фризит комп",
+        "почему фризит пк",
+        "лагает комп",
+        "лагает пк",
+        "тормозит комп",
+        "тормозит пк",
+        "фризит комп",
+        "фризит пк",
+        "что грузит комп",
+        "что грузит пк",
+        "что грузит цп",
+        "что грузит cpu",
+        "что грузит систему",
+        "нагрузка на цп",
+        "нагрузка на cpu",
+        "нагрузка на систему",
+        "загрузка цп",
+        "загрузка cpu",
+        "загрузка гп",
+        "загрузка gpu",
+        "сколько озу занято",
+        "сколько оперативки занято",
+        "сколько ram занято",
+        "сколько памяти занято",
+        "сколько места на диске",
+        "свободно на диске",
+        "какие процессы",
+        "список процессов",
+        "диспетчер задач",
+        "проверь комп",
+        "проверь пк",
+        "диагностика пк",
+        "состояние пк",
+        "состояние компа",
+        "как работает дота",
+        "как работает dota",
+        "cpu usage",
+        "ram usage",
+        "memory usage",
+        "disk space",
+        "running processes",
+        "task manager",
+        "pc slow",
+        "system status",
+        "system snapshot",
+        "system monitor",
+    ];
+    PHRASES.iter().any(|phrase| prompt.contains(phrase))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -526,6 +599,48 @@ mod tests {
         for _ in 0..16 {
             assert_eq!(select_profile(UserMode::Auto, prompt, true, false), first);
         }
+    }
+
+    #[test]
+    fn detects_system_monitor_without_workspace() {
+        for q in [
+            "промониторь как работает дота",
+            "на моем компе промониторь",
+            "почему лагает комп",
+            "сколько озу занято и какие процессы",
+            "check cpu usage and running processes",
+        ] {
+            assert_eq!(
+                detect_route(UserMode::Auto, q, false),
+                TaskRoute::SystemMonitor,
+                "failed for: {q}"
+            );
+            assert_eq!(select_profile(UserMode::Auto, q, false, false), Profile::Eco);
+        }
+        assert_eq!(
+            detect_route(UserMode::Auto, "подбери монитор 27 дюймов", false),
+            TaskRoute::Chat
+        );
+        assert_eq!(
+            detect_route(UserMode::Auto, "сколько памяти нужно алгоритму", false),
+            TaskRoute::Chat
+        );
+        assert_eq!(
+            detect_route(UserMode::Auto, "почему тормозит SQL", false),
+            TaskRoute::Chat
+        );
+        assert_eq!(
+            detect_route(
+                UserMode::Auto,
+                "Выполни весь план аккуратно шаг за шагом, проверяя результат.",
+                true
+            ),
+            TaskRoute::CodeEdit
+        );
+        assert_eq!(
+            detect_route(UserMode::Eco, "на моем компе промониторь", false),
+            TaskRoute::SystemMonitor
+        );
     }
 
     #[test]

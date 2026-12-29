@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use hubneuro_core::{
     AcpHostContext, AcpRuntimeAdapter, AgentEvent, AppConfig, CANCEL_GRACE_MS,
     CapabilityEnforcement, CliRuntimeAdapter, ConsentStatus, ConsentStore, DOCTOR_SCHEMA_VERSION,
-    DoctorInput, ExternalCapabilities, ExternalRuntimeError, FallbackFileStore, GatewayMode,
+    DoctorInput, ExternalCapabilities, ExternalRuntimeError, GatewayMode,
     GatewayProxy, GatewayProxyConfig, GatewayProxyError, MANIFEST_SCHEMA_VERSION, MediaKind,
     MediaProfileStore, PerFolderWriteLock, ProcessEnvConfig, ProfileMode, RuntimeManifest,
     RuntimeProtocol, SCHEMA_VERSION, STDERR_RING_CAPACITY, SecretError, SecretStore, SecretString,
@@ -939,14 +939,17 @@ async fn acp_adapter_and_ndjson_cli_adapter_handle_events_and_host_mediated_fs()
             "    elif method == 'session/new':\n",
             "        send({'jsonrpc': '2.0', 'id': msg['id'], 'result': {'sessionId': 'mock-sess-1'}})\n",
             "    elif method == 'session/prompt':\n",
-            "        send({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'Привет из ACP'}}}})\n",
-            "        send({'jsonrpc': '2.0', 'id': 101, 'method': 'fs/write_text_file', 'params': {'path': 'note.txt', 'content': 'saved-by-acp\\n'}})\n",
+            "        send({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': 'mock-sess-1', 'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'Привет из ACP'}}}})\n",
+            "        send({'jsonrpc': '2.0', 'id': 100, 'method': 'fs/write_text_file', 'params': {'path': 'no-session.txt', 'content': 'blocked\\n'}})\n",
+            "        no_sess_reply = json.loads(sys.stdin.readline())\n",
+            "        no_session_denied = 'error' in no_sess_reply\n",
+            "        send({'jsonrpc': '2.0', 'id': 101, 'method': 'fs/write_text_file', 'params': {'sessionId': 'mock-sess-1', 'path': 'note.txt', 'content': 'saved-by-acp\\n'}})\n",
             "        fs_reply = json.loads(sys.stdin.readline())\n",
             "        fs_ok = ('result' in fs_reply) and ('error' not in fs_reply)\n",
-            "        send({'jsonrpc': '2.0', 'id': 102, 'method': 'terminal/create', 'params': {'command': 'echo blocked'}})\n",
+            "        send({'jsonrpc': '2.0', 'id': 102, 'method': 'terminal/create', 'params': {'sessionId': 'mock-sess-1', 'command': 'echo blocked'}})\n",
             "        term_reply = json.loads(sys.stdin.readline())\n",
             "        term_denied = 'error' in term_reply\n",
-            "        send({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': f' | fs_ok={fs_ok};terminal_denied={term_denied}'}}}})\n",
+            "        send({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': 'mock-sess-1', 'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': f' | no_session_denied={no_session_denied};fs_ok={fs_ok};terminal_denied={term_denied}'}}}})\n",
             "        send({'jsonrpc': '2.0', 'id': msg['id'], 'result': {'stopReason': 'end_turn'}})\n",
         ),
     )
@@ -988,6 +991,45 @@ async fn acp_adapter_and_ndjson_cli_adapter_handle_events_and_host_mediated_fs()
     let acp_env = ProcessEnvConfig::isolated(isolated_profile_dir(tmp.path(), &acp_manifest.id));
 
     let (tx, mut rx) = mpsc::channel(64);
+    let consumer = tokio::spawn(async move {
+        let mut combined_text = String::new();
+        let mut done_stop_reason = None;
+        let mut done_checkpoints = Vec::new();
+        let mut saw_acp_write_approval = false;
+        while let Some(event) = rx.recv().await {
+            match event {
+                AgentEvent::ApprovalRequired {
+                    tool_name,
+                    request,
+                    reply,
+                    ..
+                } => {
+                    assert_eq!(tool_name, "acp_write");
+                    assert_eq!(request.tool, "acp_write");
+                    assert!(request.diff.is_some(), "acp_write approval must include diff");
+                    saw_acp_write_approval = true;
+                    let _ = reply.send(hubneuro_core::ApprovalChoice::ApproveOnce);
+                }
+                AgentEvent::TextDelta(chunk) => combined_text.push_str(&chunk),
+                AgentEvent::Done {
+                    stop_reason,
+                    checkpoint_ids,
+                    ..
+                } => {
+                    done_stop_reason = Some(stop_reason);
+                    done_checkpoints = checkpoint_ids;
+                }
+                _ => {}
+            }
+        }
+        (
+            combined_text,
+            done_stop_reason,
+            done_checkpoints,
+            saw_acp_write_approval,
+        )
+    });
+
     let checkpoints = tokio::time::timeout(
         Duration::from_secs(10),
         run_acp_turn(
@@ -1004,6 +1046,7 @@ async fn acp_adapter_and_ndjson_cli_adapter_handle_events_and_host_mediated_fs()
                 session_id,
                 capabilities: acp_caps,
                 cancellation: None,
+                approval_timeout: Some(Duration::from_secs(5)),
             },
             tx,
         ),
@@ -1012,30 +1055,20 @@ async fn acp_adapter_and_ndjson_cli_adapter_handle_events_and_host_mediated_fs()
     .expect("acp turn timed out")
     .expect("acp turn failed");
 
-    let mut combined_text = String::new();
-    let mut done_stop_reason = None;
-    let mut done_checkpoints = Vec::new();
-    while let Ok(event) = rx.try_recv() {
-        match event {
-            AgentEvent::TextDelta(chunk) => combined_text.push_str(&chunk),
-            AgentEvent::Done {
-                stop_reason,
-                checkpoint_ids,
-                ..
-            } => {
-                done_stop_reason = Some(stop_reason);
-                done_checkpoints = checkpoint_ids;
-            }
-            _ => {}
-        }
-    }
+    let (combined_text, done_stop_reason, done_checkpoints, saw_acp_write_approval) =
+        consumer.await.expect("consumer task");
 
+    assert!(saw_acp_write_approval, "expected explicit ApproveOnce for acp_write");
+    assert!(
+        !workspace.join("no-session.txt").exists(),
+        "request without sessionId must not create files"
+    );
     assert!(
         combined_text.contains("Привет из ACP"),
         "missing ACP greeting in {combined_text:?}"
     );
     assert!(
-        combined_text.contains("fs_ok=True;terminal_denied=True"),
+        combined_text.contains("no_session_denied=True;fs_ok=True;terminal_denied=True"),
         "unexpected ACP host mediation result: {combined_text:?}"
     );
     assert_eq!(done_stop_reason, Some(TurnStopReason::EndTurn));
@@ -1055,6 +1088,7 @@ async fn acp_adapter_and_ndjson_cli_adapter_handle_events_and_host_mediated_fs()
     assert_eq!(cp_files.len(), 1);
     assert_eq!(cp_files[0].rel_path, "note.txt");
     assert!(!cp_files[0].existed);
+    assert!(cp_files[0].after_sha256.is_some(), "checked post-write hash must be recorded");
 
     // NdjsonOneShot must close stdin (EOF) so sys.stdin.read() returns immediately.
     let ndjson_script = tmp.path().join("mock_ndjson.py");
@@ -1193,11 +1227,27 @@ fn byok_media_profile_binds_key_to_canonical_origin_and_rejects_insecure_urls() 
             .expect("valid https url");
     assert_eq!(origin, "https://media.example.com:443");
 
+    #[derive(Default)]
+    struct MockOsStore(Mutex<std::collections::HashMap<String, SecretString>>);
+    impl SecretStore for MockOsStore {
+        fn get(&self, account: &str) -> Result<Option<SecretString>, SecretError> {
+            Ok(self.0.lock().unwrap().get(account).cloned())
+        }
+        fn set(&self, account: &str, secret: &SecretString) -> Result<(), SecretError> {
+            self.0.lock().unwrap().insert(account.to_owned(), secret.clone());
+            Ok(())
+        }
+        fn delete(&self, account: &str) -> Result<(), SecretError> {
+            self.0.lock().unwrap().remove(account);
+            Ok(())
+        }
+    }
+
     let tmp = TempDir::new("byok-media");
     let profiles_path = tmp.path().join("media_profiles.json");
-    let secrets = FallbackFileStore::new(tmp.path().join("secrets.json"));
+    let secrets = MockOsStore::default();
 
-    let profile = MediaProfileStore::upsert_profile_with_consent(
+    let profile = MediaProfileStore::upsert_profile(
         &profiles_path,
         &secrets,
         "studio-one",
@@ -1207,7 +1257,6 @@ fn byok_media_profile_binds_key_to_canonical_origin_and_rejects_insecure_urls() 
         vec![MediaKind::Image],
         Some(&SecretString::new(CANARY_MEDIA_SECRET)),
         false,
-        true,
     )
     .expect("upsert profile");
 
@@ -1259,7 +1308,7 @@ fn byok_media_profile_binds_key_to_canonical_origin_and_rejects_insecure_urls() 
     assert!(secrets.get(&profile.keychain_account).expect("old key deleted").is_none());
 
     // Store a key on :8443, then change host and verify invalidation again.
-    let on_alt_port = MediaProfileStore::upsert_profile_with_consent(
+    let on_alt_port = MediaProfileStore::upsert_profile(
         &profiles_path,
         &secrets,
         "studio-one",
@@ -1269,7 +1318,6 @@ fn byok_media_profile_binds_key_to_canonical_origin_and_rejects_insecure_urls() 
         vec![MediaKind::Image],
         Some(&SecretString::new("canary-media-byok-second-987654321")),
         false,
-        true,
     )
     .expect("upsert alt port key");
     let changed_host = MediaProfileStore::upsert_profile(

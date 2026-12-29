@@ -11,12 +11,13 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hubneuro_core::{
-    AgentContext, BoundedText, BudgetError, GatewayClient, MICRO_BOUNDED_TEXT_MAX,
-    MICRO_REPORT_MAX_TOKENS, MemoryError, MemoryKind, MemoryOrigin, MicroAgentPolicy,
-    MicroAgentRequest, MicroAgentRunner, MicroTask, PerFolderWriteLock, PrewalkError,
-    PrewalkFileTarget, PrewalkPlan, Profile, QuotaZone, ReadOnlyWorkspaceAccess, SCHEMA_VERSION,
-    ScopedFileId, SessionGrants, Storage, TaskRoute, ToolName, ToolPack, TurnOptions, UsageLedger,
-    UserMode, WebFetchConfig, WebFetchError, WorkspaceJail, WriteLockError, add_memory_entry,
+    Actual, AgentContext, BoundedText, BudgetError, ChargeId, GatewayClient,
+    MICRO_BOUNDED_TEXT_MAX, MICRO_REPORT_MAX_TOKENS, MemoryError, MemoryKind, MemoryOrigin,
+    MicroAgentPolicy, MicroAgentRequest, MicroAgentRunner, MicroTask, Owner, PerFolderWriteLock,
+    PrewalkError, PrewalkFileTarget, PrewalkPlan, Profile, QuotaZone, ReadOnlyWorkspaceAccess,
+    SCHEMA_VERSION, ScopedFileId, SessionGrants, Storage, TaskRoute, Tokens, ToolName, ToolPack,
+    TurnOptions, Unit, UsageLedger, UserMode, WebFetchConfig, WebFetchError, WorkspaceJail,
+    WriteLockError, add_memory_entry,
     fetch_web_document, is_public_ip, list_memory_entries, normalize_folder_id,
     run_agent_turn_with_options, select_relevant_memories, sha256_hex, should_use_prewalk,
 };
@@ -299,8 +300,8 @@ fn demo_gateway_key() -> String {
 #[test]
 fn usage_ledger_concurrent_barrier_enforces_root_and_child_invariants() {
     // Phase A: 3 threads (parent + 2 children) race simultaneously through a barrier.
-    let ledger = UsageLedger::new(4_000);
-    assert_eq!(ledger.child_limit(), 1_000);
+    let ledger = UsageLedger::new(Tokens(4_000));
+    assert_eq!(ledger.child_limit(), Tokens(1_000));
 
     let barrier = Arc::new(Barrier::new(3));
     let active_children = Arc::new(AtomicUsize::new(0));
@@ -311,13 +312,19 @@ fn usage_ledger_concurrent_barrier_enforces_root_and_child_invariants() {
     let t_parent = thread::spawn(move || {
         b_parent.wait();
         let mut res = l_parent
-            .reserve_parent(2_400)
+            .reserve(Owner::Root, Tokens(2_400), ChargeId::new(1, 1, 0))
             .expect("parent reserve must fit within root limit");
         let snap = l_parent.snapshot();
-        assert!(snap.spent + snap.reserved <= snap.limit);
-        assert!(snap.child_spent + snap.child_reserved <= snap.limit / 4);
-        res.mark_sent();
-        res.commit(1_800);
+        assert!(snap.committed() <= snap.limit);
+        assert!(
+            snap.child_spent
+                .saturating_add(snap.child_reserved)
+                .saturating_add(snap.child_held)
+                <= snap.child_limit()
+        );
+        res.mark_sent().expect("mark_sent");
+        res.commit(Actual::Measured(Tokens(1_800)))
+            .expect("commit");
     });
 
     let mut child_handles = Vec::new();
@@ -328,13 +335,18 @@ fn usage_ledger_concurrent_barrier_enforces_root_and_child_invariants() {
         let max_active = Arc::clone(&max_active_children);
         child_handles.push(thread::spawn(move || {
             b_child.wait();
-            match l_child.reserve_child(600) {
+            match l_child.reserve(Owner::Child, Tokens(600), ChargeId::new(1, 2 + idx as u64, 1)) {
                 Ok(mut res) => {
                     let now_active = active.fetch_add(1, Ordering::SeqCst) + 1;
                     max_active.fetch_max(now_active, Ordering::SeqCst);
                     let snap = l_child.snapshot();
-                    assert!(snap.spent + snap.reserved <= snap.limit);
-                    assert!(snap.child_spent + snap.child_reserved <= snap.limit / 4);
+                    assert!(snap.committed() <= snap.limit);
+                    assert!(
+                        snap.child_spent
+                            .saturating_add(snap.child_reserved)
+                            .saturating_add(snap.child_held)
+                            <= snap.child_limit()
+                    );
                     // Keep the lease alive briefly so any racing sibling hits the guard.
                     thread::sleep(Duration::from_millis(20));
                     active.fetch_sub(1, Ordering::SeqCst);
@@ -342,8 +354,8 @@ fn usage_ledger_concurrent_barrier_enforces_root_and_child_invariants() {
                         // Unsent drop releases the reservation back to the pool.
                         drop(res);
                     } else {
-                        res.mark_sent();
-                        res.commit(350);
+                        res.mark_sent().expect("mark_sent");
+                        res.commit(Actual::Measured(Tokens(350))).expect("commit");
                     }
                     true
                 }
@@ -364,58 +376,72 @@ fn usage_ledger_concurrent_barrier_enforces_root_and_child_invariants() {
     );
 
     let snap_after_race = ledger.snapshot();
-    assert_eq!(snap_after_race.reserved, 0);
-    assert_eq!(snap_after_race.child_reserved, 0);
+    assert_eq!(snap_after_race.reserved, Tokens(0));
+    assert_eq!(snap_after_race.child_reserved, Tokens(0));
     assert!(snap_after_race.spent <= snap_after_race.limit);
-    assert!(snap_after_race.child_spent <= snap_after_race.limit / 4);
+    assert!(snap_after_race.child_spent <= snap_after_race.child_limit());
 
     // Phase B: deterministic checks for unsent drop, mark_sent drop, and smaller commit.
-    let deterministic = UsageLedger::new(4_000);
+    let deterministic = UsageLedger::new(Tokens(4_000));
 
     // 1. Unsent reservation dropped -> fully refunded to available balance.
-    let unsent = deterministic.reserve_child(500).expect("unsent reserve");
-    assert_eq!(deterministic.snapshot().reserved, 500);
-    assert_eq!(deterministic.snapshot().child_reserved, 500);
+    let unsent = deterministic
+        .reserve(Owner::Child, Tokens(500), ChargeId::new(2, 1, 1))
+        .expect("unsent reserve");
+    assert_eq!(deterministic.snapshot().reserved, Tokens(500));
+    assert_eq!(deterministic.snapshot().child_reserved, Tokens(500));
     drop(unsent);
     let after_unsent = deterministic.snapshot();
-    assert_eq!(after_unsent.spent, 0);
-    assert_eq!(after_unsent.reserved, 0);
-    assert_eq!(after_unsent.child_spent, 0);
-    assert_eq!(after_unsent.child_reserved, 0);
-    assert_eq!(after_unsent.remaining(), 4_000);
-    assert_eq!(after_unsent.child_remaining(), 1_000);
+    assert_eq!(after_unsent.spent, Tokens(0));
+    assert_eq!(after_unsent.reserved, Tokens(0));
+    assert_eq!(after_unsent.child_spent, Tokens(0));
+    assert_eq!(after_unsent.child_reserved, Tokens(0));
+    assert_eq!(after_unsent.remaining(), Tokens(4_000));
+    assert_eq!(after_unsent.child_remaining(), Tokens(1_000));
 
-    // 2. Sent reservation dropped (timeout/disconnect) -> conservatively booked into spent.
+    // 2. Sent reservation dropped (timeout/disconnect) -> moved into `held` until reconciled.
     let mut sent_dropped = deterministic
-        .reserve_child(400)
+        .reserve(Owner::Child, Tokens(400), ChargeId::new(2, 2, 1))
         .expect("sent-dropped reserve");
-    sent_dropped.mark_sent();
+    sent_dropped.mark_sent().expect("mark_sent");
+    let sent_dropped_id = sent_dropped.id();
     drop(sent_dropped);
     let after_sent_drop = deterministic.snapshot();
-    assert_eq!(after_sent_drop.spent, 400);
-    assert_eq!(after_sent_drop.reserved, 0);
-    assert_eq!(after_sent_drop.child_spent, 400);
-    assert_eq!(after_sent_drop.child_reserved, 0);
+    assert_eq!(after_sent_drop.held, Tokens(400));
+    assert_eq!(after_sent_drop.reserved, Tokens(0));
+    assert_eq!(after_sent_drop.child_held, Tokens(400));
+    assert_eq!(after_sent_drop.child_reserved, Tokens(0));
     assert!(matches!(
-        deterministic.reserve_child(601),
+        deterministic.reserve(Owner::Child, Tokens(601), ChargeId::new(2, 3, 1)),
         Err(BudgetError::ChildLimitExceeded {
             requested: 601,
-            available: 600
+            available: 600,
+            unit: "tokens",
         })
     ));
 
+    // Reconcile the held charge to confirm final spend.
+    assert_eq!(
+        deterministic.reconcile(sent_dropped_id, Actual::Measured(Tokens(400))),
+        Ok(true)
+    );
+
     // 3. Commit with smaller actual cost -> difference is returned to the pool.
-    let mut parent = deterministic.reserve_parent(1_000).expect("parent reserve");
-    parent.mark_sent();
-    parent.commit(350);
+    let mut parent = deterministic
+        .reserve(Owner::Root, Tokens(1_000), ChargeId::new(2, 4, 0))
+        .expect("parent reserve");
+    parent.mark_sent().expect("mark_sent");
+    parent
+        .commit(Actual::Measured(Tokens(350)))
+        .expect("commit");
     let final_snap = deterministic.snapshot();
-    assert_eq!(final_snap.spent, 750);
-    assert_eq!(final_snap.reserved, 0);
-    assert_eq!(final_snap.remaining(), 3_250);
-    assert_eq!(final_snap.child_spent, 400);
-    assert_eq!(final_snap.child_remaining(), 600);
-    assert!(final_snap.spent + final_snap.reserved <= final_snap.limit);
-    assert!(final_snap.child_spent + final_snap.child_reserved <= final_snap.limit / 4);
+    assert_eq!(final_snap.spent, Tokens(750));
+    assert_eq!(final_snap.reserved, Tokens(0));
+    assert_eq!(final_snap.remaining(), Tokens(3_250));
+    assert_eq!(final_snap.child_spent, Tokens(400));
+    assert_eq!(final_snap.child_remaining(), Tokens(600));
+    assert!(final_snap.committed() <= final_snap.limit);
+    assert!(final_snap.child_spent <= final_snap.child_limit());
 }
 
 #[test]
@@ -521,13 +547,13 @@ async fn microagent_policy_blocks_restricted_zones_and_runner_isolates_parent_hi
     let grants = SessionGrants::new();
     let scoped = ScopedFileId::new(&jail, &grants, "lib.rs").expect("scoped file");
     let access = Arc::new(ReadOnlyWorkspaceAccess::new(jail, grants));
-    let ledger = Arc::new(UsageLedger::new(4_000));
+    let ledger = Arc::new(UsageLedger::new(Tokens(4_000)));
 
     let parent_secret_marker = "PARENT_CHAT_ONLY_MARKER_9f3c";
     let report_json = r#"{"status":"ok","summary":"Найдена функция entry","findings":[{"path":"lib.rs","note":"публичная точка входа"}],"uncertainties":[]}"#;
     let escaped = serde_json::to_string(report_json).expect("escape report json");
     let sse = format!(
-        "data: {{\"choices\":[{{\"delta\":{{\"content\":{escaped}}}}}]}}\n\n\
+        "data: {{\"choices\":[{{\"delta\":{{\"content\":{escaped}}},\"finish_reason\":\"stop\"}}]}}\n\n\
          data: {{\"usage\":{{\"prompt_tokens\":90,\"completion_tokens\":50,\"total_tokens\":140}}}}\n\n\
          data: [DONE]\n\n"
     );
@@ -538,7 +564,7 @@ async fn microagent_policy_blocks_restricted_zones_and_runner_isolates_parent_hi
     let goal = BoundedText::<MICRO_BOUNDED_TEXT_MAX>::new("Найди публичную функцию входа")
         .expect("bounded goal");
     let mut request =
-        MicroAgentRequest::new(MicroTask::Explore, goal, vec![scoped], "deepseek", 500);
+        MicroAgentRequest::new(MicroTask::Explore, goal, vec![scoped], "deepseek", Tokens(500));
     // Requesting a value above MICRO_REPORT_MAX_TOKENS must still be clamped to <= 800.
     request.max_output_tokens = 2_400;
 
@@ -546,10 +572,10 @@ async fn microagent_policy_blocks_restricted_zones_and_runner_isolates_parent_hi
     assert_eq!(report.status, "ok");
     assert_eq!(report.summary, "Найдена функция entry");
     assert_eq!(report.findings.len(), 1);
-    assert_eq!(ledger.snapshot().spent, 140);
-    assert_eq!(ledger.snapshot().child_spent, 140);
-    assert_eq!(ledger.snapshot().reserved, 0);
-    assert_eq!(ledger.snapshot().child_reserved, 0);
+    assert_eq!(ledger.snapshot().spent, Tokens(140));
+    assert_eq!(ledger.snapshot().child_spent, Tokens(140));
+    assert_eq!(ledger.snapshot().reserved, Tokens(0));
+    assert_eq!(ledger.snapshot().child_reserved, Tokens(0));
 
     let requests = server.join().expect("mock server join");
     let (_headers, body) = &requests[0];
@@ -889,7 +915,7 @@ async fn project_memory_never_mutates_stable_system_prefix_in_agent_turn() {
     let storage = Storage::in_memory().expect("in-memory storage");
     let folder_id = normalize_folder_id(jail.root());
 
-    let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"Готово\"}}]}\n\n\
+    let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"Готово\"},\"finish_reason\":\"stop\"}]}\n\n\
                data: {\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":5,\"total_tokens\":25}}\n\n\
                data: [DONE]\n\n";
     let (base_url, server) = spawn_sse_sequence(vec![sse.to_owned(), sse.to_owned()]);

@@ -1,45 +1,62 @@
 # HubNeuro Desktop
 
-Нативное кроссплатформенное приложение (Rust + GPUI) и консольный клиент `hub` для работы с любым OpenAI-compatible API — по умолчанию настроен пресет бесплатного шлюза HubNeuro (`https://api.aillmsystems.com/v1`), адрес сервера и API-ключ свободно меняются в интерфейсе или через флаги CLI.
+Native cross-platform AI desktop app (Rust + GPUI) and companion CLI (`hub`) that brings open-source AI workflows together in one beginner-friendly app — no terminal setup, Node.js, Python, or manual config files required.
 
-## Возможности (Phase 0–11: Harness 2.0, Skills 2.0, вайб-кодинг, Медиа-студия, память проекта, веб, квоты и P2-экосистема для опытных)
+Ships with the HubNeuro gateway preset (`https://api.aillmsystems.com/v1`) by default; both the API base URL and API key are freely configurable in Settings or via CLI flags.
 
-- **Десктоп-окно (`hubneuro-app`):** тёмный интерфейс на `gpui 0.3.0` + `gpui-component 1.1.0` + `gpui_platform 0.3.0` (Windows, Linux, macOS):
-  - сворачиваемая левая панель с деревом **«Проекты → чаты»**, добавлением папок через системный диалог ОС и вкладками **«Новый чат»**, **«Студия»** (генерация бесплатных фото, русская озвучка MP3, сборка роликов-сторибордов MP4 / экспорт комплекта для видеоредактора и локальный монтаж), **«Память»** («Что приложение помнит»: локальные заметки папки с проверкой актуальности, закреплением, автосканированием и сбросом), **«Скиллы»**, **«Использование»** (счётчики, прогресс-бары и тепловая карта активности за 36 недель), **«Настройки»** и (только при включённом «Режиме для опытных») **«Расширенные»**;
-  - компактная панель ввода с кнопками **«+»** (выбор папки), **плавающими выпадающими меню** (с анимацией открытия, закрытием по клику мимо и `Esc`) для модели, **лимита токенов на задачу** (**Авто / Эконом 8k / Обычный 20k / Макс 60k**) и режима с защитой (**Авто / Код / Эконом / Веб**), плюс живое кольцо прогресса `ProgressCircle`;
-  - **режим «Без папки» и быстрый обзор папки:** можно сразу общаться без выбора папки (обычный чат, тексты, идеи, учёба), а с открытой папкой список файлов выполняется локально за `0` токенов и обзор структуры — за 1 запрос с детерминированной картой проекта (`project_map`/`list_dir`);
-  - **автоматический регулятор квот (`кр.`, `100 кр. = $1`):** мгновенное чтение заголовков `x-hubneuro-*` / `x-ratelimit-*`, мягкая (`<=30%`) и строгая (`<=10%`) экономия, жёсткий кап `max_tokens <= 8192` и понятные сообщения по каждому типу `429`;
-  - **баланс и лимиты в реальном времени** в верхней панели и по клику на кольцо (карточка **«5-часовое окно»** и **«Недельный лимит»** с таймерами сброса, статусом шлюза и задержкой по моделям из публичных `/site/config` и `/api/status`, локальным учётом в SQLite `usage_events` и поддержкой `/v1/usage`);
-  - **Markdown-ответы** (`TextView::markdown` с плавным появлением), карточки блоков кода с кнопкой **«Копировать»**, кнопка **«Копировать ответ»**, горячие клавиши (`Ctrl/Cmd+N` новый чат, `Ctrl/Cmd+B` панель слева, `Ctrl/Cmd+O` папка проекта, `Esc` стоп генерации), минимальный размер окна `860×560`, сброс адреса API к HubNeuro и релиз Windows без консольного окна;
-  - подсвеченные кнопки **«Что дальше»** под последним ответом помощника (работают локально без лишних токенов: проверить тесты, объяснить правки, продолжить с большим бюджетом, откатить шаг);
-  - настраиваемый OpenAI-compatible API и маскированный ключ (OS Keychain с fallback `0600`), сворачиваемый **предпросмотр правок** (`PatchPreview` с `+N / -M` и подсветкой diff), квитанции **«Что изменилось»** на каждом сообщении помощника с защищённой кнопкой **«Отменить правку»** без Git (SHA-256 проверка конфликта при ручной правке), тумблер **«Режим для опытных»** (открывает статистику эффективности кэша и панель **«Расширенные»**: подключение внешних ACP/JSON-RPC/NDJSON движков с явным SHA-256 согласием, нескрываемым баннером активной внешней сессии и локальным `GatewayProxy`, диагностику окружения `doctor`, детерминированный `SetupPlan` с откатом и собственные HTTPS медиа-серверы BYOK), таймер `429 Retry-After` и лог диагностики старта/GPU.
-- **Консольный клиент (`hub`):**
-  - `hub check [--api-base-url URL] [--api-key KEY]` — проверка подключения и списка моделей;
-  - `hub doctor [--json]` — локальная диагностика окружения (конфиг, хранилище ключей, SQLite, FFmpeg, манифесты) без секретов и без запуска непроверенных бинарников (коды возврата `0`/`1`/`2`);
-  - `hub runtime list|check|revoke` — список манифестов внешних движков, проверка согласия/SHA-256 и отзыв согласия;
-  - `hub chat "<запрос>" [--mode auto|code|eco] [--budget auto|economy|balanced|deep] [--model deepseek] [--session ID] [--workspace PATH] [--yes] [--db-path PATH] [--api-base-url URL] [--api-key KEY]` — агентный чат с инструментами, бюджетом токенов, подтверждениями, многоходовой историей SQLite и точками отката без Git;
-  - `hub history [--session ID] [--limit N] [--db-path PATH]` — история сессий, сообщений и точек отката;
-  - `hub undo [<ID>] [--change-set <ID>] [--force] [--workspace PATH] [--db-path PATH]` — откат файлов шага или всего многофайлового набора без Git с проверкой конфликта ручных правок (`--force` для принудительного отката);
-  - `hub receipts [--session ID] [--limit N] [--db-path PATH]` — квитанции изменённых файлов с `+N/-M` и статусом отката;
-  - `hub media check|image|speech|export` — проверка бесплатных медиа-квот и FFmpeg, генерация фото (`0 кр.`), русской озвучки MP3 (`0 кр.`) и экспорт комплекта ролика;
-  - `hub memory list|add|pin|delete|clear|scan` — управление локальной памятью папки с проверкой секретов и SHA-256 актуальности;
-  - `hub skills` — список встроенных универсальных скиллов.
-- **Ядро (`hubneuro-core`):** клиент `/v1/models` и SSE `/v1/chat/completions` (`delta.tool_calls`, живые заголовки квот, HTTPS + запрет редиректов), классификация `401`/`403`/`429 error.code + Retry-After`/`5xx`, `QuotaGovernor` (`Green`/`Yellow`/`Red`/`HardStop`/`Unknown`) с динамическим ужесточением посреди хода, типизированный `UsageLedger` (`Tokens`/`MicroCredits`/`MicroUsd`, `overage`, `<= limit`, `child <= limit/4`), `TaskState` + `VerificationPlanner` (нативные zero-shell проверки JSON/TOML/CSV/HTML и ограниченный auto-verify/repair цикл), `TaskRoute`, depth-first `ProjectMap` и `extract_ranked_symbol_outline` с номерами строк, принудительно проверяемые на исполнении `ToolPack`, 10 локальных инструментов (`analyze_csv`, `read_file` с `rev=<8hex>`/маскированием/дедупликацией, `list_dir`, `project_map`, `glob`, `search_text`, `web_fetch`, `apply_patch` с мульти-эдитом и кандидатами ошибок, `write_file` `create`/`replace`, потоковый компактный `run_command`), SSRF- и DNS-rebinding-защищённый `web_fetch` без `unsafe`, изолированные read-only микро-субагенты `MicroAgentRunner`, подключённый 2-фазный `PrewalkPlan`, локальная память `project_memory` (SHA-256 актуальность, закреплённые `Convention`-правила, строгий динамический хвост), запрет shell-листинга (`ls`/`dir`/`tree`/`cat`), `RuntimeEngine` (`NativeCoreEngine`) с Loop Guard и append-only префиксом `Eco`, протокольный слой внешних движков (`RuntimeManifest`, `ConsentStore`, `ProcessSupervisor`, `AcpRuntimeAdapter`, `CliRuntimeAdapter`), локальный `GatewayProxy` на `127.0.0.1:0` (256-битный CSPRNG-токен, `subtle`, потоковый SSE с учётом токенов), `DoctorReport`, `SetupPlan` с автооткатом, подсистема `media` (фото `/v1/images/generations`, озвучка `/v1/audio/speech` с разбиением и 502-восстановлением, персистентные раскадровки, безопасный опциональный FFmpeg с ASCII staging, типизированный монтаж `EditOp`, экспорт комплекта без FFmpeg, BYOK-профили `MediaEndpointProfile`), `WorkspaceJail`, `PerFolderWriteLock` / `WriteLease`, жёсткий denylist, `CheckpointManager` (SHA-256 конфликт-чек, CRLF/LF, `FileReceipt`, `undo_change_set_checked`), origin-bound `KeyringWithFallback` с явным согласием на fallback, SQLite v9 (WAL, `local_only`, `task_states`, `project_skill_consents`) и редактирование секретов.
-- **Встроенные скиллы (`hubneuro-skills`):** 15 компактных универсальных скиллов на русском языке без личных данных и внутренних адресов (целиком помещаются в бюджеты `Eco`/`Code` без обрезки; включая `general-assistant`, `media-creator`, `app-starter`, `table-analysis`, `folder-organizer`, `script-automation`, `web-research`), точный матчинг (`ё→е`, границы слов, `negative:` триггеры, `forced_skill_id`) и строгий загрузчик пользовательских/проектных скиллов (`<= 32 KiB`, без дубликатов/неизвестных ключей/секретов, SHA-256 consent-гейт).
+## Built for Beginners, Extensible for Power Users
 
-## Архитектура и проверки
+Many powerful open-source AI tools live across separate CLIs, configs, and scripts. HubNeuro Desktop unifies everyday open-source AI workflows — chat, safe folder edits with unified-diff previews, Git-free undo checkpoints, reusable `SKILL.md` skills, local CSV analysis, and media creation — inside a single lightweight native window with safe defaults. Power users can also opt into Expert Mode for CLI automation (`hub`), custom OpenAI-compatible/BYOK endpoints, environment diagnostics (`doctor`), and opt-in external CLI/ACP runtimes.
 
-Подробное описание слоёв и дорожной карты — в [ARCHITECTURE.md](ARCHITECTURE.md).
+## API Compatibility & Boundaries
+
+| Capability | Requirements & Actual Scope |
+| --- | --- |
+| Chat & tool calling | `POST /v1/chat/completions` (`stream: true`, OpenAI `tools`/`tool_calls`) and `GET /v1/models`. Remote endpoints require HTTPS; plain `http://` is permitted only for loopback (`127.0.0.1`, `localhost`, `::1`). |
+| Gateway status & quotas | When using the default HubNeuro endpoint, reads `/site/config`, `/api/status`, optional `/v1/usage` (Bearer), and `x-hubneuro-*` / `x-ratelimit-*` headers. For third-party endpoints, displays only actually returned data and local counters. |
+| Media Studio | `/v1/images/generations` and `/v1/audio/speech` (availability depends on the configured endpoint). Local MP4 assembly uses an optional user-installed system `ffmpeg` (never bundled); asset bundle export works without FFmpeg. |
+| Credential storage | OS credential store (`Windows Credential Manager`, `macOS Keychain`, `Linux Secret Service`). Plaintext file fallback is blocked without explicit user consent (`0600` permissions apply on Unix; Windows file access depends on profile ACLs). |
+
+## Key Features
+
+- **Native GPUI Window (`hubneuro-app`, `gpui 0.3.0` + `gpui-component 1.1.0`):**
+  - Collapsible **Projects → Chats** sidebar with native folder picker and tabs for **New Chat**, **Studio**, **Memory**, **Skills**, **Usage**, **Settings**, and (opt-in Expert Mode) **Advanced**.
+  - **No-folder chat** for everyday questions plus **workspace-confined coding** with local directory mapping (`list_dir`/`project_map`), unified-diff previews (`+N / -M`), per-message **What Changed** receipts, and Git-free undo checkpoints with SHA-256 manual-edit conflict detection.
+  - Model selector, task token budgets (**Auto / Eco 8k / Standard 20k / Max 60k**), mode selector (**Auto / Code / Eco / Web**), `Esc` cancellation, and keyboard shortcuts (`Ctrl/Cmd+N`, `Ctrl/Cmd+B`, `Ctrl/Cmd+O`).
+  - **What's Next** action chips under the latest reply (local actions such as undo run locally; follow-up prompts send a new model request within the active budget).
+  - **Expert Mode (opt-in):** environment diagnostics (`doctor`), BYOK media profiles, and opt-in external runtime adapters (disabled by default, gated by explicit SHA-256 consent).
+- **Companion CLI (`hub`):** `check`, `doctor [--json]`, `chat`, `history`, `undo`, `receipts`, `runtime list|check|revoke`, `media check|image|speech|export`, `memory list|add|pin|delete|clear|scan`, `skills`, `skill-audit`, `skill-revoke`, and `eval <skills-v1|harness-v1> --offline --format json`.
+- **Core (`hubneuro-core`):** `#![forbid(unsafe_code)]`, `WorkspaceJail`, sensitive-path and destructive-command denylist, local SQLite `v9` (WAL), `CheckpointManager` (CRLF/LF preservation + SHA-256), native `analyze_csv`, SSRF-protected `web_fetch`, local folder memory, 10 local tools, live `command_stream` + bounded `process_tree`, typed `UsageLedger`, per-modality BYOK media endpoint routing (`Recipient::{AppDefault, Saved}` via OS credential store), and deterministic secret redaction in logs and diagnostics.
+- **Skills (`hubneuro-skills`):** 15 compact bundled Russian skills with zero personal data, plus a quarantined external `SKILL.md` importer (`<= 32 KiB`, static audit, validated single-component ASCII ID, secret-redacted diff, and SHA-256 consent scoped to folder/policy revision). External skills are injected strictly as untrusted `user` `context_data` (never `system`) and never execute scripts automatically.
+
+## Documentation & Policies
+
+- Architecture and implementation boundaries: [ARCHITECTURE.md](ARCHITECTURE.md)
+- Windows 11 tester guide (Russian): [docs/WIN11_TESTER_GUIDE.md](docs/WIN11_TESTER_GUIDE.md)
+- Security policy & vulnerability reporting: [SECURITY.md](SECURITY.md)
+- Code signing status (unsigned beta with `SHA256SUMS.txt` and SmartScreen guide; SignPath Foundation declined due to repository age/visibility): [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md)
+- Contributing guidelines: [CONTRIBUTING.md](CONTRIBUTING.md)
+- Code of conduct: [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
+- Third-party software notices: [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES)
+
+## Build & Verification
+
+Prerequisites: stable Rust (edition 2024), `python3 >= 3.11`, and (on Linux) GPUI GUI development headers listed in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ```bash
 ./scripts/check-skills-privacy.sh
-./scripts/generate-sbom.sh --check
+SOURCE_DATE_EPOCH=0 ./scripts/generate-sbom.sh --check
 cargo test --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 ```
 
-Перед отправкой в GitHub дополнительно запускается `./scripts/check-skills-privacy.sh --public` (сканирование всех отслеживаемых файлов, проверка отсутствия локальных служебных файлов и `gitleaks`), а детерминированный CycloneDX SBOM генерируется из `Cargo.lock` через `./scripts/generate-sbom.sh`.
+Before public release packaging, also run `./scripts/check-skills-privacy.sh --public` and `gitleaks`, and generate the deterministic full-graph CycloneDX 1.5 SBOM from `Cargo.lock`:
 
-## Лицензия
+```bash
+cargo fetch --locked
+SOURCE_DATE_EPOCH=0 ./scripts/generate-sbom.sh --check --out sbom-cyclonedx.json
+```
 
-[MIT](LICENSE)
+## License
+
+Distributed under the [MIT License](LICENSE). See [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES) for bundled Rust crate attributions.

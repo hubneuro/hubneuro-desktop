@@ -278,7 +278,7 @@ fn read_http_request(stream: &mut TcpStream) -> String {
 }
 
 fn sse_content(text: &str) -> String {
-    let chunk = json!({ "choices": [{ "delta": { "content": text } }] });
+    let chunk = json!({ "choices": [{ "delta": { "content": text }, "finish_reason": "stop" }] });
     format!("data: {chunk}\n\ndata: [DONE]\n\n")
 }
 
@@ -1189,7 +1189,7 @@ async fn native_core_engine_is_object_safe_reports_capabilities_and_runs_turn() 
     let gateway = MockGateway::start(vec![MockResponse::sse(sse_content("Движок работает."))]);
     let client = GatewayClient::new(gateway.base_url.clone(), test_key()).expect("client");
     let mut grants = SessionGrants::new();
-    let (tx, rx) = mpsc::channel(32);
+    let (ui_tx, mut ui_rx) = mpsc::channel(32);
     let ctx = AgentContext {
         client: &client,
         storage: &storage,
@@ -1208,25 +1208,32 @@ async fn native_core_engine_is_object_safe_reports_capabilities_and_runs_turn() 
         auto_memory_enabled: true,
         ..TurnOptions::default()
     };
+    let input = hubneuro_core::RuntimeInput {
+        id: hubneuro_core::TurnId(1),
+        ctx,
+        prompt: "Привет",
+        options,
+        budgets: std::sync::Arc::new(hubneuro_core::TurnBudgets::unbounded()),
+        attempts: std::sync::Arc::new(std::sync::Mutex::new(hubneuro_core::AttemptTree::new(
+            tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+        ))),
+    };
 
-    let (result, events, _) =
-        drive_turn(engine.run_turn(ctx, "Привет", options, tx), rx, ApprovalChoice::Deny).await;
-    assert!(result.is_ok(), "engine.run_turn failed: {result:?}");
+    let outcome = hubneuro_core::coordinate(engine.as_ref(), input, ui_tx).await;
+    assert_eq!(
+        outcome.exit.transport,
+        hubneuro_core::TransportEnd::Completed,
+        "coordinated native turn failed: {outcome:?}"
+    );
+    assert_eq!(outcome.exit.reason, Some(TurnStopReason::EndTurn));
+    assert!(outcome.exit.assistant_message_id.is_some());
     assert_eq!(gateway.finish().len(), 1);
 
     let mut text = String::new();
-    let mut saw_done = false;
-    for event in events {
-        match event {
-            AgentEvent::TextDelta(delta) => text.push_str(&delta),
-            AgentEvent::Done {
-                stop_reason: TurnStopReason::EndTurn,
-                assistant_message_id: Some(_),
-                ..
-            } => saw_done = true,
-            _ => {}
+    while let Ok(turn_event) = ui_rx.try_recv() {
+        if let hubneuro_core::EngineEvent::TextDelta(delta) = turn_event.event {
+            text.push_str(&delta);
         }
     }
     assert_eq!(text, "Движок работает.");
-    assert!(saw_done);
 }

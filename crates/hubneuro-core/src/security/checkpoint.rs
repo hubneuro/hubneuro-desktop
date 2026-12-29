@@ -1,26 +1,18 @@
 use std::collections::HashSet;
-use std::fmt::Write as _;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use sha2::{Digest, Sha256};
-
 use super::write_lock::PerFolderWriteLock;
-use super::{JailError, WorkspaceJail};
+use super::{Digest, JailError, WorkspaceJail, digest_bytes, digest_to_hex};
 use crate::storage::{CheckpointFile, NewCheckpointFile, Storage, StorageError};
 
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
 /// Computes the lowercase hexadecimal SHA-256 digest of raw bytes.
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(64);
-    for byte in digest {
-        let _ = write!(&mut out, "{byte:02x}");
-    }
-    out
+    digest_to_hex(&digest_bytes(bytes))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -67,6 +59,62 @@ pub struct FileReceipt {
     pub files: Vec<FileReceiptEntry>,
 }
 
+/// Immutable reference to the completed assistant reply that owns an Undo suggestion.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ReplyRef {
+    pub session: i64,
+    pub message: i64,
+    pub workspace: PathBuf,
+    pub epoch: u64,
+}
+
+/// Strictly scoped Undo target derived from a single completed assistant reply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UndoTarget {
+    One(ReplyRef, i64),
+    Group(ReplyRef, String, Vec<i64>),
+}
+
+impl UndoTarget {
+    pub fn reply(&self) -> &ReplyRef {
+        match self {
+            Self::One(reply, _) | Self::Group(reply, _, _) => reply,
+        }
+    }
+
+    pub fn checkpoint_ids(&self) -> Vec<i64> {
+        match self {
+            Self::One(_, id) => vec![*id],
+            Self::Group(_, _, ids) => ids.clone(),
+        }
+    }
+}
+
+/// Typed guard failure returned by [`recheck_undo`] before touching workspace files.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum UndoGuardError {
+    #[error("undo target workspace does not match the active folder")]
+    WorkspaceMismatch,
+    #[error("checkpoint {0} belongs to another chat session")]
+    SessionMismatch(i64),
+    #[error("checkpoint {0} belongs to another assistant reply")]
+    MessageMismatch(i64),
+    #[error("undo group is empty or contains duplicate/unsorted checkpoint IDs")]
+    InvalidGroup,
+    #[error("undo group membership changed in storage")]
+    GroupMismatch,
+    #[error("checkpoint {0} is already undone")]
+    AlreadyUndone(i64),
+    #[error("checkpoint {0} was not found")]
+    NotFound(i64),
+    #[error("file `{rel_path}` was modified after checkpoint: {reason}")]
+    Conflict { rel_path: String, reason: String },
+    #[error("workspace is busy with another write: {0}")]
+    Busy(String),
+    #[error("undo guard error: {0}")]
+    Other(String),
+}
+
 /// Summary of files restored or removed by [`undo_checkpoint`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UndoReport {
@@ -95,6 +143,32 @@ impl CheckpointManager {
         session_id: i64,
         step_id: i64,
         summary: impl Into<String>,
+        rel_paths: I,
+    ) -> Result<i64, CheckpointError>
+    where
+        I: IntoIterator<Item = P>,
+        P: AsRef<Path>,
+    {
+        Self::snapshot_before_write_in_change_set(
+            storage,
+            jail,
+            session_id,
+            step_id,
+            summary,
+            None,
+            rel_paths,
+        )
+    }
+
+    /// Snapshots target files and persists the checkpoint together with its optional
+    /// `change_set_id` inside one SQLite transaction BEFORE modifying disk.
+    pub fn snapshot_before_write_in_change_set<I, P>(
+        storage: &Storage,
+        jail: &WorkspaceJail,
+        session_id: i64,
+        step_id: i64,
+        summary: impl Into<String>,
+        change_set_id: Option<&str>,
         rel_paths: I,
     ) -> Result<i64, CheckpointError>
     where
@@ -132,8 +206,13 @@ impl CheckpointManager {
         }
 
         let summary = summary.into();
-        let checkpoint_id =
-            storage.create_checkpoint(session_id, step_id, &summary, &files)?;
+        let checkpoint_id = storage.create_checkpoint_in_change_set(
+            session_id,
+            step_id,
+            &summary,
+            change_set_id,
+            &files,
+        )?;
         Ok(checkpoint_id)
     }
 
@@ -161,6 +240,39 @@ impl CheckpointManager {
             after_sha256.as_deref(),
             lines_added,
             lines_removed,
+        )?;
+        Ok(())
+    }
+
+    /// Reads the target file once after write, verifies its exact binary SHA-256
+    /// digest equals `expected`, and records it while asserting that SQLite
+    /// updated exactly one `checkpoint_files` row.
+    pub fn record_after_write_checked(
+        storage: &Storage,
+        jail: &WorkspaceJail,
+        checkpoint_id: i64,
+        rel_path: impl AsRef<Path>,
+        expected: Digest,
+        delta: (u32, u32),
+    ) -> Result<(), CheckpointError> {
+        let rel_path = rel_path.as_ref();
+        let resolved = jail.resolve(rel_path)?;
+        let stored_rel_path = stored_relative_path(jail.root(), &resolved, rel_path)?;
+        let bytes = fs::read(&resolved).map_err(CheckpointError::Io)?;
+        let actual = digest_bytes(&bytes);
+        if actual != expected {
+            return Err(CheckpointError::Conflict {
+                rel_path: stored_rel_path,
+                reason: "контрольная сумма файла после записи не совпадает с ожидаемой".to_owned(),
+            });
+        }
+        let expected_hex = digest_to_hex(&expected);
+        storage.update_checkpoint_file_after_checked(
+            checkpoint_id,
+            &stored_rel_path,
+            &expected_hex,
+            delta.0,
+            delta.1,
         )?;
         Ok(())
     }
@@ -245,50 +357,7 @@ impl CheckpointManager {
         }
 
         let files = storage.list_checkpoint_files(checkpoint_id)?;
-        let mut work: Vec<(CheckpointFile, PathBuf)> = Vec::with_capacity(files.len());
-        for file in files {
-            let resolved = jail.resolve(&file.rel_path)?;
-            if resolved.is_dir() {
-                return Err(CheckpointError::NotAFile {
-                    rel_path: file.rel_path,
-                });
-            }
-            if file.existed && file.content_blob.is_none() {
-                return Err(CheckpointError::MissingContent {
-                    rel_path: file.rel_path,
-                });
-            }
-            work.push((file, resolved));
-        }
-
-        if !force {
-            for (file, resolved) in &work {
-                let Some(expected_hash) = file.after_sha256.as_deref() else {
-                    return Err(CheckpointError::Conflict {
-                        rel_path: file.rel_path.clone(),
-                        reason: "контрольная сумма после записи не подтверждена (возможна неполная запись или ручная правка)".to_owned(),
-                    });
-                };
-                match fs::read(resolved) {
-                    Ok(bytes) => {
-                        let actual_hash = sha256_hex(&bytes);
-                        if actual_hash != expected_hash {
-                            return Err(CheckpointError::Conflict {
-                                rel_path: file.rel_path.clone(),
-                                reason: "файл изменён вручную после правки".to_owned(),
-                            });
-                        }
-                    }
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                        return Err(CheckpointError::Conflict {
-                            rel_path: file.rel_path.clone(),
-                            reason: "файл был удалён или перемещён после правки".to_owned(),
-                        });
-                    }
-                    Err(err) => return Err(CheckpointError::Io(err)),
-                }
-            }
-        }
+        let work = Self::precheck_checkpoint_locked(jail, &files, force)?;
 
         let mut staged: Vec<(PathBuf, PathBuf)> = Vec::new();
         for (file, target) in &work {
@@ -371,10 +440,173 @@ impl CheckpointManager {
                 ..UndoReport::default()
             });
         }
+        Self::precheck_change_set_locked(storage, jail, &pending, force)?;
+        Self::restore_change_set_locked(storage, jail, &pending, force)
+    }
 
+    fn restore_change_set_locked(
+        storage: &Storage,
+        jail: &WorkspaceJail,
+        pending: &[crate::storage::Checkpoint],
+        force: bool,
+    ) -> Result<UndoReport, CheckpointError> {
+        Self::restore_change_set_locked_with_hook(storage, jail, pending, force, |_| {})
+    }
+
+    fn restore_change_set_locked_with_hook<F>(
+        storage: &Storage,
+        jail: &WorkspaceJail,
+        pending: &[crate::storage::Checkpoint],
+        force: bool,
+        mut after_step: F,
+    ) -> Result<UndoReport, CheckpointError>
+    where
+        F: FnMut(i64),
+    {
+        let mut restored: Vec<String> = Vec::new();
+        let mut deleted: Vec<String> = Vec::new();
+        for checkpoint in pending {
+            let step_report =
+                match Self::undo_checkpoint_checked_locked(storage, jail, checkpoint.id, force) {
+                    Ok(report) => report,
+                    Err(CheckpointError::Conflict { rel_path, reason })
+                        if !restored.is_empty() || !deleted.is_empty() =>
+                    {
+                        return Err(CheckpointError::Conflict {
+                            rel_path,
+                            reason: format!(
+                                "{reason} во время группового отката (уже восстановлено: {}, удалено: {})",
+                                restored.len(),
+                                deleted.len()
+                            ),
+                        });
+                    }
+                    Err(err) => return Err(err),
+                };
+            for path in step_report.restored {
+                if !deleted.contains(&path) && !restored.contains(&path) {
+                    restored.push(path);
+                }
+            }
+            for path in step_report.deleted {
+                restored.retain(|existing| existing != &path);
+                if !deleted.contains(&path) {
+                    deleted.push(path);
+                }
+            }
+            after_step(checkpoint.id);
+        }
+        Ok(UndoReport {
+            restored,
+            deleted,
+            already_undone: pending.is_empty(),
+        })
+    }
+
+    /// Re-verifies target session, reply message ownership, workspace root, group
+    /// membership, and disk byte revisions under a single [`PerFolderWriteLock`] lease
+    /// without mutating any file.
+    pub fn recheck_undo(
+        storage: &Storage,
+        jail: &WorkspaceJail,
+        target: &UndoTarget,
+    ) -> Result<(), UndoGuardError> {
+        let lock_dir = PerFolderWriteLock::effective_lock_dir();
+        let _lease = PerFolderWriteLock::shared()
+            .try_acquire(jail, &lock_dir)
+            .map_err(|err| UndoGuardError::Busy(err.to_string()))?;
+        Self::recheck_undo_locked(storage, jail, target, false)
+    }
+
+    /// Re-verifies `target` and restores all covered files under one single
+    /// [`PerFolderWriteLock`] lease (never double-acquiring the lock).
+    pub fn undo_target_checked(
+        storage: &Storage,
+        jail: &WorkspaceJail,
+        target: &UndoTarget,
+        force: bool,
+    ) -> Result<UndoReport, UndoGuardError> {
+        let lock_dir = PerFolderWriteLock::effective_lock_dir();
+        let _lease = PerFolderWriteLock::shared()
+            .try_acquire(jail, &lock_dir)
+            .map_err(|err| UndoGuardError::Busy(err.to_string()))?;
+        Self::recheck_undo_locked(storage, jail, target, force)?;
+        match target {
+            UndoTarget::One(_, cp_id) => {
+                Self::undo_checkpoint_checked_locked(storage, jail, *cp_id, force)
+                    .map_err(UndoGuardError::from_checkpoint)
+            }
+            UndoTarget::Group(reply, cs_id, _) => {
+                let checkpoints = storage
+                    .list_checkpoints_by_change_set(reply.session, cs_id)
+                    .map_err(|err| UndoGuardError::Other(err.to_string()))?;
+                let pending: Vec<_> = checkpoints.into_iter().filter(|cp| !cp.undone).collect();
+                Self::restore_change_set_locked(storage, jail, &pending, force)
+                    .map_err(UndoGuardError::from_checkpoint)
+            }
+        }
+    }
+
+    fn precheck_checkpoint_locked(
+        jail: &WorkspaceJail,
+        files: &[CheckpointFile],
+        force: bool,
+    ) -> Result<Vec<(CheckpointFile, PathBuf)>, CheckpointError> {
+        let mut work: Vec<(CheckpointFile, PathBuf)> = Vec::with_capacity(files.len());
+        for file in files {
+            let resolved = jail.resolve(&file.rel_path)?;
+            if resolved.is_dir() {
+                return Err(CheckpointError::NotAFile {
+                    rel_path: file.rel_path.clone(),
+                });
+            }
+            if file.existed && file.content_blob.is_none() {
+                return Err(CheckpointError::MissingContent {
+                    rel_path: file.rel_path.clone(),
+                });
+            }
+            work.push((file.clone(), resolved));
+        }
+        if !force {
+            for (file, resolved) in &work {
+                let Some(expected_hash) = file.after_sha256.as_deref() else {
+                    return Err(CheckpointError::Conflict {
+                        rel_path: file.rel_path.clone(),
+                        reason: "контрольная сумма после записи не подтверждена (возможна неполная запись или ручная правка)".to_owned(),
+                    });
+                };
+                match fs::read(resolved) {
+                    Ok(bytes) => {
+                        let actual_hash = sha256_hex(&bytes);
+                        if actual_hash != expected_hash {
+                            return Err(CheckpointError::Conflict {
+                                rel_path: file.rel_path.clone(),
+                                reason: "файл изменён вручную после правки".to_owned(),
+                            });
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        return Err(CheckpointError::Conflict {
+                            rel_path: file.rel_path.clone(),
+                            reason: "файл был удалён или перемещён после правки".to_owned(),
+                        });
+                    }
+                    Err(err) => return Err(CheckpointError::Io(err)),
+                }
+            }
+        }
+        Ok(work)
+    }
+
+    fn precheck_change_set_locked(
+        storage: &Storage,
+        jail: &WorkspaceJail,
+        pending: &[crate::storage::Checkpoint],
+        force: bool,
+    ) -> Result<(), CheckpointError> {
         let mut prev_state_by_path: std::collections::HashMap<String, Option<String>> =
             std::collections::HashMap::new();
-        for checkpoint in &pending {
+        for checkpoint in pending {
             let files = storage.list_checkpoint_files(checkpoint.id)?;
             for file in files {
                 let resolved = jail.resolve(&file.rel_path)?;
@@ -396,7 +628,6 @@ impl CheckpointManager {
                         });
                     };
                     if let Some(expected_after) = prev_state_by_path.get(&file.rel_path) {
-                        // Older step in the same turn must chain seamlessly into the newer step's pre-state.
                         if expected_after.as_deref() != Some(after_hash) {
                             return Err(CheckpointError::Conflict {
                                 rel_path: file.rel_path,
@@ -404,7 +635,6 @@ impl CheckpointManager {
                             });
                         }
                     } else {
-                        // Newest step touching this file must match the live bytes on disk.
                         match fs::read(&resolved) {
                             Ok(bytes) => {
                                 let actual_hash = sha256_hex(&bytes);
@@ -433,29 +663,90 @@ impl CheckpointManager {
                 }
             }
         }
+        Ok(())
+    }
 
-        let mut restored: Vec<String> = Vec::new();
-        let mut deleted: Vec<String> = Vec::new();
-        for checkpoint in &pending {
-            let step_report =
-                Self::undo_checkpoint_checked_locked(storage, jail, checkpoint.id, true)?;
-            for path in step_report.restored {
-                if !deleted.contains(&path) && !restored.contains(&path) {
-                    restored.push(path);
-                }
-            }
-            for path in step_report.deleted {
-                restored.retain(|existing| existing != &path);
-                if !deleted.contains(&path) {
-                    deleted.push(path);
-                }
+    fn recheck_undo_locked(
+        storage: &Storage,
+        jail: &WorkspaceJail,
+        target: &UndoTarget,
+        force: bool,
+    ) -> Result<(), UndoGuardError> {
+        let reply = target.reply();
+        if !reply.workspace.as_os_str().is_empty() {
+            let expected_root = fs::canonicalize(&reply.workspace)
+                .unwrap_or_else(|_| reply.workspace.clone());
+            let actual_root = fs::canonicalize(jail.root())
+                .unwrap_or_else(|_| jail.root().to_path_buf());
+            if expected_root != actual_root {
+                return Err(UndoGuardError::WorkspaceMismatch);
             }
         }
-        Ok(UndoReport {
-            restored,
-            deleted,
-            already_undone: false,
-        })
+
+        match target {
+            UndoTarget::One(_, cp_id) => {
+                let cp = storage
+                    .get_checkpoint(*cp_id)
+                    .map_err(|err| UndoGuardError::Other(err.to_string()))?
+                    .ok_or(UndoGuardError::NotFound(*cp_id))?;
+                if cp.session_id != reply.session {
+                    return Err(UndoGuardError::SessionMismatch(*cp_id));
+                }
+                if cp.message_id != Some(reply.message) {
+                    return Err(UndoGuardError::MessageMismatch(*cp_id));
+                }
+                if cp.undone {
+                    return Err(UndoGuardError::AlreadyUndone(*cp_id));
+                }
+                let files = storage
+                    .list_checkpoint_files(*cp_id)
+                    .map_err(|err| UndoGuardError::Other(err.to_string()))?;
+                Self::precheck_checkpoint_locked(jail, &files, force)
+                    .map(|_| ())
+                    .map_err(UndoGuardError::from_checkpoint)
+            }
+            UndoTarget::Group(_, cs_id, expected_ids) => {
+                if expected_ids.len() < 2
+                    || expected_ids.windows(2).any(|w| w[0] >= w[1])
+                {
+                    return Err(UndoGuardError::InvalidGroup);
+                }
+                let all = storage
+                    .list_checkpoints_by_change_set(reply.session, cs_id)
+                    .map_err(|err| UndoGuardError::Other(err.to_string()))?;
+                let pending: Vec<_> = all.into_iter().filter(|cp| !cp.undone).collect();
+                if pending.is_empty() {
+                    return Err(UndoGuardError::AlreadyUndone(expected_ids[0]));
+                }
+                let mut actual_ids: Vec<i64> = Vec::with_capacity(pending.len());
+                for cp in &pending {
+                    if cp.session_id != reply.session {
+                        return Err(UndoGuardError::SessionMismatch(cp.id));
+                    }
+                    if cp.message_id != Some(reply.message) {
+                        return Err(UndoGuardError::MessageMismatch(cp.id));
+                    }
+                    actual_ids.push(cp.id);
+                }
+                actual_ids.sort_unstable();
+                if actual_ids != *expected_ids {
+                    return Err(UndoGuardError::GroupMismatch);
+                }
+                Self::precheck_change_set_locked(storage, jail, &pending, force)
+                    .map_err(UndoGuardError::from_checkpoint)
+            }
+        }
+    }
+}
+
+impl UndoGuardError {
+    fn from_checkpoint(err: CheckpointError) -> Self {
+        match err {
+            CheckpointError::Conflict { rel_path, reason } => Self::Conflict { rel_path, reason },
+            CheckpointError::Busy(msg) => Self::Busy(msg),
+            CheckpointError::NotFound(id) => Self::NotFound(id),
+            other => Self::Other(other.to_string()),
+        }
     }
 }
 
@@ -477,6 +768,31 @@ where
     )
 }
 
+/// Free-function form of [`CheckpointManager::snapshot_before_write_in_change_set`].
+pub fn snapshot_before_write_in_change_set<I, P>(
+    storage: &Storage,
+    jail: &WorkspaceJail,
+    session_id: i64,
+    step_id: i64,
+    summary: impl Into<String>,
+    change_set_id: Option<&str>,
+    rel_paths: I,
+) -> Result<i64, CheckpointError>
+where
+    I: IntoIterator<Item = P>,
+    P: AsRef<Path>,
+{
+    CheckpointManager::snapshot_before_write_in_change_set(
+        storage,
+        jail,
+        session_id,
+        step_id,
+        summary,
+        change_set_id,
+        rel_paths,
+    )
+}
+
 /// Free-function form of [`CheckpointManager::record_after_write`].
 pub fn record_after_write(
     storage: &Storage,
@@ -493,6 +809,25 @@ pub fn record_after_write(
         rel_path,
         lines_added,
         lines_removed,
+    )
+}
+
+/// Free-function form of [`CheckpointManager::record_after_write_checked`].
+pub fn record_after_write_checked(
+    storage: &Storage,
+    jail: &WorkspaceJail,
+    checkpoint_id: i64,
+    rel_path: impl AsRef<Path>,
+    expected: Digest,
+    delta: (u32, u32),
+) -> Result<(), CheckpointError> {
+    CheckpointManager::record_after_write_checked(
+        storage,
+        jail,
+        checkpoint_id,
+        rel_path,
+        expected,
+        delta,
     )
 }
 
@@ -521,6 +856,25 @@ pub fn undo_checkpoint_checked(
     force: bool,
 ) -> Result<UndoReport, CheckpointError> {
     CheckpointManager::undo_checkpoint_checked(storage, jail, checkpoint_id, force)
+}
+
+/// Free-function form of [`CheckpointManager::recheck_undo`].
+pub fn recheck_undo(
+    storage: &Storage,
+    jail: &WorkspaceJail,
+    target: &UndoTarget,
+) -> Result<(), UndoGuardError> {
+    CheckpointManager::recheck_undo(storage, jail, target)
+}
+
+/// Free-function form of [`CheckpointManager::undo_target_checked`].
+pub fn undo_target_checked(
+    storage: &Storage,
+    jail: &WorkspaceJail,
+    target: &UndoTarget,
+    force: bool,
+) -> Result<UndoReport, UndoGuardError> {
+    CheckpointManager::undo_target_checked(storage, jail, target, force)
 }
 
 fn stored_relative_path(
@@ -923,6 +1277,143 @@ mod tests {
             receipts[0].files[0].after_sha256.as_deref(),
             Some(sha256_hex(b"new1\nnew2\n").as_str())
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn group_undo_rechecks_after_hash_before_each_step_and_preserves_mid_undo_manual_edit() {
+        let (root, jail, storage, session_id) = setup("group-mid-edit");
+        let target = root.join("same.txt");
+        fs::write(&target, b"v0\n").expect("write v0");
+
+        let cp_a = CheckpointManager::snapshot_before_write_in_change_set(
+            &storage,
+            &jail,
+            session_id,
+            1,
+            "step A",
+            Some("cs-abc"),
+            ["same.txt"],
+        )
+        .expect("cp A");
+        fs::write(&target, b"v1\n").expect("write v1");
+        CheckpointManager::record_after_write_checked(
+            &storage,
+            &jail,
+            cp_a,
+            "same.txt",
+            digest_bytes(b"v1\n"),
+            (1, 1),
+        )
+        .expect("after A");
+
+        let cp_b = CheckpointManager::snapshot_before_write_in_change_set(
+            &storage,
+            &jail,
+            session_id,
+            2,
+            "step B",
+            Some("cs-abc"),
+            ["same.txt"],
+        )
+        .expect("cp B");
+        fs::write(&target, b"v2\n").expect("write v2");
+        CheckpointManager::record_after_write_checked(
+            &storage,
+            &jail,
+            cp_b,
+            "same.txt",
+            digest_bytes(b"v2\n"),
+            (1, 1),
+        )
+        .expect("after B");
+
+        let cp_c = CheckpointManager::snapshot_before_write_in_change_set(
+            &storage,
+            &jail,
+            session_id,
+            3,
+            "step C",
+            Some("cs-abc"),
+            ["same.txt"],
+        )
+        .expect("cp C");
+        fs::write(&target, b"v3\n").expect("write v3");
+        CheckpointManager::record_after_write_checked(
+            &storage,
+            &jail,
+            cp_c,
+            "same.txt",
+            digest_bytes(b"v3\n"),
+            (1, 1),
+        )
+        .expect("after C");
+
+        let pending = storage
+            .list_checkpoints_by_change_set(session_id, "cs-abc")
+            .expect("list cs");
+        assert_eq!(pending.len(), 3);
+        assert_eq!(pending[0].id, cp_c);
+
+        // Simulate a concurrent manual edit arriving right after reverting step C -> B,
+        // before reverting step B -> A. Step B must re-check disk against B.after_sha256
+        // and refuse to overwrite the manual edit.
+        let err = CheckpointManager::restore_change_set_locked_with_hook(
+            &storage,
+            &jail,
+            &pending,
+            false,
+            |undone_id| {
+                if undone_id == cp_c {
+                    fs::write(&target, b"manual-between-steps\n").expect("manual edit");
+                }
+            },
+        )
+        .expect_err("mid-undo manual edit must trigger Conflict");
+        assert!(matches!(
+            err,
+            CheckpointError::Conflict { ref rel_path, .. } if rel_path == "same.txt"
+        ));
+        assert_eq!(
+            fs::read(&target).expect("read after conflict"),
+            b"manual-between-steps\n"
+        );
+        assert!(storage.get_checkpoint(cp_c).expect("get C").expect("C").undone);
+        assert!(!storage.get_checkpoint(cp_b).expect("get B").expect("B").undone);
+        assert!(!storage.get_checkpoint(cp_a).expect("get A").expect("A").undone);
+
+        // Clean A -> B -> C group undo without external edits restores exact v0 bytes.
+        let target2 = root.join("clean.txt");
+        fs::write(&target2, b"c0\n").expect("write c0");
+        for (step, bytes) in [(4, b"c1\n".as_slice()), (5, b"c2\n"), (6, b"c3\n")] {
+            let cp = CheckpointManager::snapshot_before_write_in_change_set(
+                &storage,
+                &jail,
+                session_id,
+                step,
+                format!("clean {step}"),
+                Some("cs-clean"),
+                ["clean.txt"],
+            )
+            .expect("clean cp");
+            fs::write(&target2, bytes).expect("write clean");
+            CheckpointManager::record_after_write_checked(
+                &storage,
+                &jail,
+                cp,
+                "clean.txt",
+                digest_bytes(bytes),
+                (1, 1),
+            )
+            .expect("clean after");
+        }
+        let report = CheckpointManager::undo_change_set_checked(
+            &storage, &jail, session_id, "cs-clean", false,
+        )
+        .expect("clean A->B->C undo");
+        assert_eq!(report.restored, vec!["clean.txt".to_owned()]);
+        assert_eq!(fs::read(&target2).expect("read c0"), b"c0\n");
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -1,10 +1,9 @@
 use std::fs;
 use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
-use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use grep_regex::RegexMatcherBuilder;
 use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkMatch};
@@ -12,19 +11,22 @@ use ignore::WalkBuilder;
 use serde_json::{Value, json};
 use similar::TextDiff;
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::process::Command;
 use tokio::sync::watch;
 
 use crate::csv_tool::analyze_csv;
+use crate::dejavu::FailureCode;
 use crate::governor::{
     RED_ZONE_MAX_READ_LINES, RED_ZONE_MAX_SEARCH_RESULTS, RED_ZONE_MAX_TOOL_OUTPUT_BYTES,
 };
 use crate::profiles::Profile;
 use crate::project_map::{MapLimits, build_project_map, list_dir as list_dir_impl};
 use crate::security::{
-    ApprovalDecision, CheckpointError, CheckpointManager, JailError, PerFolderWriteLock,
-    SessionGrants, ToolKind, WorkspaceJail, WriteLease, detect_line_endings, evaluate_tool_policy,
-    normalize_line_endings, redact_secrets, restore_line_endings, sha256_hex,
+    ApprovalDecision, ApprovalRegistry, ApprovalView, CheckpointError, CheckpointManager,
+    CommandSpec, Digest, Impact, JailError, PerFolderWriteLock, PrepareRequest, PreparedSpawn,
+    Rev, SessionGrants, SpawnError, SpawnPermit, Surface, ToolKind, WorkspaceJail, WriteLease,
+    detect_line_endings, digest_bytes, evaluate_tool_policy, evaluate_tool_policy_at,
+    normalize_line_endings, prepare_spawn, redact_secrets, restore_line_endings, sha256_hex,
+    spawn_authorized,
 };
 use crate::storage::Storage;
 use crate::web_fetch::{WebFetchConfig, WebFetchError, fetch_web_document};
@@ -60,12 +62,13 @@ pub enum ToolName {
     ReadFile,
     RunCommand,
     SearchText,
+    SystemSnapshot,
     WebFetch,
     WriteFile,
 }
 
 impl ToolName {
-    pub const ALL: [ToolName; 10] = [
+    pub const ALL: [ToolName; 11] = [
         ToolName::AnalyzeCsv,
         ToolName::ApplyPatch,
         ToolName::Glob,
@@ -74,6 +77,7 @@ impl ToolName {
         ToolName::ReadFile,
         ToolName::RunCommand,
         ToolName::SearchText,
+        ToolName::SystemSnapshot,
         ToolName::WebFetch,
         ToolName::WriteFile,
     ];
@@ -88,6 +92,7 @@ impl ToolName {
             ToolName::ReadFile => "read_file",
             ToolName::RunCommand => "run_command",
             ToolName::SearchText => "search_text",
+            ToolName::SystemSnapshot => "system_snapshot",
             ToolName::WebFetch => "web_fetch",
             ToolName::WriteFile => "write_file",
         }
@@ -103,6 +108,7 @@ impl ToolName {
             | ToolName::ReadFile
             | ToolName::ListDir
             | ToolName::ProjectMap
+            | ToolName::SystemSnapshot
             | ToolName::WebFetch => ToolKind::Read,
             ToolName::Glob | ToolName::SearchText => ToolKind::Search,
             ToolName::ApplyPatch | ToolName::WriteFile => ToolKind::Write,
@@ -115,15 +121,27 @@ impl ToolName {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ToolPack {
     None,
+    SystemRead,
     ReadOnly,
     Code,
     Web,
 }
 
 impl ToolPack {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ToolPack::None => "none",
+            ToolPack::SystemRead => "system_read",
+            ToolPack::Web => "web",
+            ToolPack::ReadOnly => "read_only",
+            ToolPack::Code => "code",
+        }
+    }
+
     pub const fn tools(self) -> &'static [ToolName] {
         match self {
             ToolPack::None => &[],
+            ToolPack::SystemRead => &[ToolName::SystemSnapshot],
             ToolPack::Web => &[ToolName::WebFetch],
             ToolPack::ReadOnly => &[
                 ToolName::AnalyzeCsv,
@@ -295,6 +313,17 @@ fn definition(name: ToolName) -> ToolDefinition {
                 "additionalProperties": false
             }),
         },
+        ToolName::SystemSnapshot => ToolDefinition {
+            name,
+            description: "Read a safe local snapshot of this computer: OS version, CPU (model/freq/usage), GPU (model, VRAM, GTT, utilization, temp, driver/power if available), temperature sensors, RAM/swap, anonymized disk sizes, and process names/CPU%/RAM MiB (on Windows also RAM sticks/speed, disk media types, power plan). No command lines, env vars, or personal file contents. Requires user approval. Call at most once per turn unless the user asks for another check.",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "process_filter": {"type": "string", "description": "Optional process name substring to check (for example: dota2, chrome)."}
+                },
+                "additionalProperties": false
+            }),
+        },
         ToolName::WebFetch => ToolDefinition {
             name,
             description: "Fetch a public HTTPS web page and return sanitized plain text wrapped as untrusted external data.",
@@ -391,6 +420,15 @@ impl Cancellation {
         *self.tx.borrow()
     }
 
+    /// Waits asynchronously until cancellation is signaled (returns immediately if already cancelled).
+    pub async fn cancelled(&self) {
+        let mut rx = self.subscribe();
+        if *rx.borrow() {
+            return;
+        }
+        let _ = rx.wait_for(|cancelled| *cancelled).await;
+    }
+
     fn subscribe(&self) -> watch::Receiver<bool> {
         self.tx.subscribe()
     }
@@ -413,6 +451,12 @@ pub struct ToolContext<'a> {
     pub tight_limits: bool,
     pub eco_mode: bool,
     pub expected_sha256: Option<&'a str>,
+    pub change_set_id: Option<&'a str>,
+    pub auto_write_budget:
+        Option<&'a std::sync::Mutex<crate::security::WorkspaceAutoBudget>>,
+    pub cancellation: Option<&'a Cancellation>,
+    pub one_shot_approved: bool,
+    pub now: Option<Instant>,
 }
 
 impl<'a> ToolContext<'a> {
@@ -434,6 +478,11 @@ impl<'a> ToolContext<'a> {
             tight_limits: false,
             eco_mode: profile == Profile::Eco,
             expected_sha256: None,
+            change_set_id: None,
+            auto_write_budget: None,
+            cancellation: None,
+            one_shot_approved: false,
+            now: None,
         }
     }
 
@@ -449,6 +498,34 @@ impl<'a> ToolContext<'a> {
 
     pub fn with_expected_sha256(mut self, expected_sha256: &'a str) -> Self {
         self.expected_sha256 = Some(expected_sha256);
+        self
+    }
+
+    pub fn with_change_set_id(mut self, change_set_id: &'a str) -> Self {
+        self.change_set_id = Some(change_set_id);
+        self
+    }
+
+    pub fn with_auto_write_budget(
+        mut self,
+        auto_write_budget: &'a std::sync::Mutex<crate::security::WorkspaceAutoBudget>,
+    ) -> Self {
+        self.auto_write_budget = Some(auto_write_budget);
+        self
+    }
+
+    pub fn with_cancellation(mut self, cancellation: &'a Cancellation) -> Self {
+        self.cancellation = Some(cancellation);
+        self
+    }
+
+    pub fn with_one_shot_approved(mut self, one_shot_approved: bool) -> Self {
+        self.one_shot_approved = one_shot_approved;
+        self
+    }
+
+    pub fn with_now(mut self, now: Instant) -> Self {
+        self.now = Some(now);
         self
     }
 }
@@ -469,6 +546,42 @@ pub struct ToolOutput {
     pub truncated: bool,
     pub diff: Option<DiffPayload>,
     pub failed: bool,
+    pub failure: Option<FailureCode>,
+}
+
+impl ToolOutput {
+    pub fn success(
+        text: String,
+        checkpoint_id: Option<i64>,
+        truncated: bool,
+        diff: Option<DiffPayload>,
+    ) -> Self {
+        Self {
+            text,
+            checkpoint_id,
+            truncated,
+            diff,
+            failed: false,
+            failure: None,
+        }
+    }
+
+    pub fn failure(
+        text: String,
+        checkpoint_id: Option<i64>,
+        truncated: bool,
+        diff: Option<DiffPayload>,
+        code: FailureCode,
+    ) -> Self {
+        Self {
+            text,
+            checkpoint_id,
+            truncated,
+            diff,
+            failed: true,
+            failure: Some(code),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -478,6 +591,7 @@ pub struct ApprovalRequest {
     pub target: String,
     pub preview: String,
     pub diff: Option<DiffPayload>,
+    pub one_shot_only: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -828,6 +942,103 @@ pub fn search_text(
     Ok(SearchResult { matches, truncated })
 }
 
+const AUTO_WRITE_BUDGET_BLOCK_RU: &str = "Превышен лимит автоматических правок за ход (20 файлов / 2 МиБ). Подтвердите эту правку отдельно.";
+
+fn prewrite_snapshot_bytes(resolved: &Path, rel: &str) -> Result<usize, ToolError> {
+    match fs::metadata(resolved) {
+        Ok(metadata) => usize::try_from(metadata.len()).map_err(|_| {
+            ToolError::Other(format!("file `{rel}` is too large for snapshot accounting"))
+        }),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(err) => Err(ToolError::Io(err)),
+    }
+}
+
+fn lock_auto_write_budget(
+    budget: &std::sync::Mutex<crate::security::WorkspaceAutoBudget>,
+) -> std::sync::MutexGuard<'_, crate::security::WorkspaceAutoBudget> {
+    match budget.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+fn auto_write_budget_can_admit(
+    ctx: &ToolContext<'_>,
+    rel: &str,
+    written_bytes: usize,
+    snapshot_bytes: usize,
+) -> bool {
+    let now = ctx.now.unwrap_or_else(Instant::now);
+    if ctx.one_shot_approved
+        || !ctx
+            .grants
+            .effective_trust_level_at(now)
+            .allows_automatic_workspace_writes()
+    {
+        return true;
+    }
+    let Some(budget) = ctx.auto_write_budget else {
+        return false;
+    };
+    lock_auto_write_budget(budget).can_admit(rel, written_bytes, snapshot_bytes)
+}
+
+fn auto_write_budget_consume(
+    ctx: &ToolContext<'_>,
+    rel: &str,
+    written_bytes: usize,
+    snapshot_bytes: usize,
+) -> bool {
+    let now = ctx.now.unwrap_or_else(Instant::now);
+    if ctx.one_shot_approved
+        || !ctx
+            .grants
+            .effective_trust_level_at(now)
+            .allows_automatic_workspace_writes()
+    {
+        return true;
+    }
+    let Some(budget) = ctx.auto_write_budget else {
+        return false;
+    };
+    lock_auto_write_budget(budget).try_consume(rel, written_bytes, snapshot_bytes)
+}
+
+fn ensure_not_cancelled_or_revoked(ctx: &ToolContext<'_>) -> Result<(), ToolError> {
+    let now = ctx.now.unwrap_or_else(Instant::now);
+    if ctx.cancellation.is_some_and(Cancellation::is_cancelled) {
+        return Err(ToolError::CommandCancelled);
+    }
+    if !ctx.grants.live_guard_is_valid() {
+        return Err(ToolError::Denied(
+            "разрешения сессии отозваны или изменены; запись отменена".to_owned(),
+        ));
+    }
+    if ctx.grants.is_elevated_expired_at(now) {
+        return Err(ToolError::Denied(
+            "срок расширенного доступа истёк; запись отменена".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_write_still_authorized(ctx: &ToolContext<'_>, rel: &str) -> Result<(), ToolError> {
+    let now = ctx.now.unwrap_or_else(Instant::now);
+    ensure_not_cancelled_or_revoked(ctx)?;
+    match evaluate_tool_policy_at(ToolKind::Write, rel, ctx.grants, now) {
+        ApprovalDecision::Deny(reason) => Err(ToolError::Denied(reason)),
+        ApprovalDecision::Ask => Err(ToolError::Denied(
+            "разрешение на запись больше не активно".to_owned(),
+        )),
+        ApprovalDecision::Allow => Ok(()),
+    }
+}
+
+fn budget_limit_preview(preview: &str) -> String {
+    format!("{AUTO_WRITE_BUDGET_BLOCK_RU}\n\n{preview}")
+}
+
 pub fn write_file(
     ctx: &ToolContext<'_>,
     path: &str,
@@ -848,12 +1059,27 @@ pub fn write_file_with_mode(
     enforce_write_mode(&resolved, &rel, mode, expected_sha.as_deref(), ctx.expected_sha256)?;
     let (final_bytes, diff_payload, preview) = prepare_write_content(&resolved, &rel, content)?;
     if decision == ApprovalDecision::Ask {
+        ensure_not_cancelled_or_revoked(ctx)?;
         return Ok(ToolOutcome::ApprovalRequired(ApprovalRequest {
             tool: ToolName::WriteFile.as_str(),
             kind: ToolKind::Write,
             target: rel,
             preview,
             diff: diff_payload,
+            one_shot_only: false,
+        }));
+    }
+    ensure_write_still_authorized(ctx, &rel)?;
+    let snapshot_bytes = prewrite_snapshot_bytes(&resolved, &rel)?;
+    if !auto_write_budget_can_admit(ctx, &rel, final_bytes.len(), snapshot_bytes) {
+        ensure_not_cancelled_or_revoked(ctx)?;
+        return Ok(ToolOutcome::ApprovalRequired(ApprovalRequest {
+            tool: ToolName::WriteFile.as_str(),
+            kind: ToolKind::Write,
+            target: rel,
+            preview: budget_limit_preview(&preview),
+            diff: diff_payload,
+            one_shot_only: true,
         }));
     }
 
@@ -873,34 +1099,54 @@ pub fn write_file_with_mode(
             "file `{rel}` changed concurrently before write; re-read and retry"
         )));
     }
-    let checkpoint_id = CheckpointManager::snapshot_before_write(
+    ensure_write_still_authorized(ctx, &rel)?;
+    if !auto_write_budget_consume(ctx, &rel, final_bytes.len(), snapshot_bytes) {
+        ensure_not_cancelled_or_revoked(ctx)?;
+        return Ok(ToolOutcome::ApprovalRequired(ApprovalRequest {
+            tool: ToolName::WriteFile.as_str(),
+            kind: ToolKind::Write,
+            target: rel,
+            preview: budget_limit_preview(&preview),
+            diff: diff_payload,
+            one_shot_only: true,
+        }));
+    }
+    ensure_write_still_authorized(ctx, &rel)?;
+    let checkpoint_id = CheckpointManager::snapshot_before_write_in_change_set(
         ctx.storage,
         ctx.jail,
         ctx.session_id,
         ctx.step_id,
         format!("write_file: {rel}"),
+        ctx.change_set_id,
         [resolved.as_path()],
     )?;
-    atomic_write(&resolved, &final_bytes)?;
+    run_after_snapshot_hook(&rel);
+    if let Err(err) = atomic_write_authorized(ctx, &rel, &resolved, &final_bytes) {
+        let _ = ctx.storage.delete_checkpoint(checkpoint_id);
+        return Err(err);
+    }
     let (added, removed) = diff_payload
         .as_ref()
         .map(|payload| (payload.added, payload.removed))
         .unwrap_or((0, 0));
-    CheckpointManager::record_after_write(
+    CheckpointManager::record_after_write_checked(
         ctx.storage,
         ctx.jail,
         checkpoint_id,
         &rel,
-        u32::try_from(added).unwrap_or(u32::MAX),
-        u32::try_from(removed).unwrap_or(u32::MAX),
+        digest_bytes(&final_bytes),
+        (
+            u32::try_from(added).unwrap_or(u32::MAX),
+            u32::try_from(removed).unwrap_or(u32::MAX),
+        ),
     )?;
-    Ok(ToolOutcome::Completed(ToolOutput {
-        text: format!("wrote {} bytes to {rel}", final_bytes.len()),
-        checkpoint_id: Some(checkpoint_id),
-        truncated: false,
-        diff: diff_payload,
-        failed: false,
-    }))
+    Ok(ToolOutcome::Completed(ToolOutput::success(
+        format!("wrote {} bytes to {rel}", final_bytes.len()),
+        Some(checkpoint_id),
+        false,
+        diff_payload,
+    )))
 }
 
 pub fn apply_patch(
@@ -1020,13 +1266,12 @@ pub fn apply_patch_multi(
     let updated_raw = restore_line_endings(&updated_file, ending);
     let diff_payload = build_diff_payload(&rel, &old_file, &updated_file);
     if updated_raw.as_bytes() == raw_bytes.as_slice() {
-        return Ok(ToolOutcome::Completed(ToolOutput {
-            text: format!("no changes in {rel}"),
-            checkpoint_id: None,
-            truncated: false,
-            diff: Some(diff_payload),
-            failed: false,
-        }));
+        return Ok(ToolOutcome::Completed(ToolOutput::success(
+            format!("no changes in {rel}"),
+            None,
+            false,
+            Some(diff_payload),
+        )));
     }
     let preview = if diff_payload.unified_diff.is_empty() {
         format!("patch {rel} (no textual changes)")
@@ -1034,12 +1279,27 @@ pub fn apply_patch_multi(
         diff_payload.unified_diff.clone()
     };
     if decision == ApprovalDecision::Ask {
+        ensure_not_cancelled_or_revoked(ctx)?;
         return Ok(ToolOutcome::ApprovalRequired(ApprovalRequest {
             tool: ToolName::ApplyPatch.as_str(),
             kind: ToolKind::Write,
             target: rel,
             preview,
             diff: Some(diff_payload),
+            one_shot_only: false,
+        }));
+    }
+    ensure_write_still_authorized(ctx, &rel)?;
+    let snapshot_bytes = raw_bytes.len();
+    if !auto_write_budget_can_admit(ctx, &rel, updated_raw.len(), snapshot_bytes) {
+        ensure_not_cancelled_or_revoked(ctx)?;
+        return Ok(ToolOutcome::ApprovalRequired(ApprovalRequest {
+            tool: ToolName::ApplyPatch.as_str(),
+            kind: ToolKind::Write,
+            target: rel,
+            preview: budget_limit_preview(&preview),
+            diff: Some(diff_payload),
+            one_shot_only: true,
         }));
     }
 
@@ -1059,93 +1319,163 @@ pub fn apply_patch_multi(
             "file `{rel}` changed concurrently before patch; re-read and retry"
         )));
     }
-    let checkpoint_id = CheckpointManager::snapshot_before_write(
+    ensure_write_still_authorized(ctx, &rel)?;
+    if !auto_write_budget_consume(ctx, &rel, updated_raw.len(), snapshot_bytes) {
+        ensure_not_cancelled_or_revoked(ctx)?;
+        return Ok(ToolOutcome::ApprovalRequired(ApprovalRequest {
+            tool: ToolName::ApplyPatch.as_str(),
+            kind: ToolKind::Write,
+            target: rel,
+            preview: budget_limit_preview(&preview),
+            diff: Some(diff_payload),
+            one_shot_only: true,
+        }));
+    }
+    ensure_write_still_authorized(ctx, &rel)?;
+    let checkpoint_id = CheckpointManager::snapshot_before_write_in_change_set(
         ctx.storage,
         ctx.jail,
         ctx.session_id,
         ctx.step_id,
         format!("apply_patch: {rel}"),
+        ctx.change_set_id,
         [resolved.as_path()],
     )?;
-    atomic_write(&resolved, updated_raw.as_bytes())?;
-    CheckpointManager::record_after_write(
+    run_after_snapshot_hook(&rel);
+    if let Err(err) = atomic_write_authorized(ctx, &rel, &resolved, updated_raw.as_bytes()) {
+        let _ = ctx.storage.delete_checkpoint(checkpoint_id);
+        return Err(err);
+    }
+    CheckpointManager::record_after_write_checked(
         ctx.storage,
         ctx.jail,
         checkpoint_id,
         &rel,
-        u32::try_from(diff_payload.added).unwrap_or(u32::MAX),
-        u32::try_from(diff_payload.removed).unwrap_or(u32::MAX),
+        digest_bytes(updated_raw.as_bytes()),
+        (
+            u32::try_from(diff_payload.added).unwrap_or(u32::MAX),
+            u32::try_from(diff_payload.removed).unwrap_or(u32::MAX),
+        ),
     )?;
-    Ok(ToolOutcome::Completed(ToolOutput {
-        text: format!("patched {rel}"),
-        checkpoint_id: Some(checkpoint_id),
-        truncated: false,
-        diff: Some(diff_payload),
-        failed: false,
-    }))
+    Ok(ToolOutcome::Completed(ToolOutput::success(
+        format!("patched {rel}"),
+        Some(checkpoint_id),
+        false,
+        Some(diff_payload),
+    )))
 }
 
-pub async fn run_command(
+/// User-facing RU warning shown for OS-impacting or unclassified shell commands.
+pub const SYSTEM_IMPACT_WARNING_RU: &str = "Изменение настроек Windows / системной среды: откат ОС не гарантируется, разрешение только на один запуск";
+
+const SCRIPT_REV_MAX_BYTES: u64 = 1024 * 1024;
+
+pub(crate) enum PreparedCommand {
+    Ready {
+        plan: PreparedSpawn,
+        permit: SpawnPermit,
+    },
+    NeedsApproval {
+        plan: PreparedSpawn,
+        view: ApprovalView,
+    },
+}
+
+pub(crate) fn prepare_command_for_agent(
     ctx: &ToolContext<'_>,
+    registry: &mut ApprovalRegistry,
+    turn_id: u64,
+    call_id: &str,
     command: &str,
+    ttl: Duration,
+    now: Instant,
+) -> Result<PreparedCommand, ToolError> {
+    let plan = prepare_spawn(PrepareRequest {
+        jail: ctx.jail,
+        grants: ctx.grants,
+        session_id: ctx.session_id,
+        turn_id,
+        step_id: ctx.step_id,
+        call_id,
+        command,
+        ttl,
+        now,
+    })
+    .map_err(map_spawn_error)?;
+    let requires_prompt = matches!(plan.impact(), Impact::ConfirmOnce(_))
+        || *plan.policy_decision() == ApprovalDecision::Ask;
+    if requires_prompt {
+        let view = registry.register(&plan).map_err(map_spawn_error)?;
+        Ok(PreparedCommand::NeedsApproval { plan, view })
+    } else {
+        let permit = registry
+            .issue_ordinary_if_allowed(&plan, now)
+            .map_err(map_spawn_error)?;
+        Ok(PreparedCommand::Ready { plan, permit })
+    }
+}
+
+pub(crate) fn spawn_prepared_command(
+    plan: PreparedSpawn,
+    permit: SpawnPermit,
+    cancellation: Option<&Cancellation>,
+) -> Result<crate::process_tree::ProcessTree, ToolError> {
+    spawn_authorized(plan, permit, cancellation).map_err(map_spawn_error)
+}
+
+pub(crate) async fn wait_command_tree(
+    ctx: &ToolContext<'_>,
+    mut tree: crate::process_tree::ProcessTree,
     timeout_secs: Option<u64>,
     cancellation: Option<&Cancellation>,
+    sink: Option<crate::command_stream::CommandSink>,
 ) -> Result<ToolOutcome, ToolError> {
-    if command.trim().is_empty() {
-        return Err(ToolError::InvalidArguments {
-            tool: "run_command",
-            message: "`command` must not be empty".to_owned(),
-        });
-    }
-    let decision = evaluate_tool_policy(ToolKind::Shell, command, ctx.grants);
-    let decision = match decision {
-        ApprovalDecision::Deny(message) => return Err(ToolError::Denied(message)),
-        other => other,
-    };
-    if decision == ApprovalDecision::Ask {
-        return Ok(ToolOutcome::ApprovalRequired(ApprovalRequest {
-            tool: ToolName::RunCommand.as_str(),
-            kind: ToolKind::Shell,
-            target: command.to_owned(),
-            preview: format!("$ {}", redact_secrets(command)),
-            diff: None,
-        }));
-    }
     if cancellation.is_some_and(Cancellation::is_cancelled) {
+        let _ = crate::process_tree::stop_tree(&mut tree, Duration::from_secs(2)).await;
         return Err(ToolError::CommandCancelled);
     }
-
     let timeout_secs = timeout_secs
         .unwrap_or(DEFAULT_COMMAND_TIMEOUT_SECS)
         .clamp(1, MAX_COMMAND_TIMEOUT_SECS);
-    let mut process = build_shell_command(command);
-    process
-        .current_dir(ctx.jail.root())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    let mut child = process.spawn()?;
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
+    let stdout_pipe = tree.child_mut().stdout.take();
+    let stderr_pipe = tree.child_mut().stderr.take();
 
     let outcome = {
+        let out_sink = sink.clone();
+        let err_sink = sink;
         let wait_all = async {
             let out_fut = async {
                 match stdout_pipe {
-                    Some(pipe) => read_stream_bounded(pipe, COMMAND_CAPTURE_MAX_BYTES).await,
-                    None => StreamCapture::default(),
+                    Some(pipe) => {
+                        read_stream_live(
+                            pipe,
+                            COMMAND_CAPTURE_MAX_BYTES,
+                            crate::command_stream::Pipe::Stdout,
+                            out_sink,
+                        )
+                        .await
+                    }
+                    None => (StreamCapture::default(), None),
                 }
             };
             let err_fut = async {
                 match stderr_pipe {
-                    Some(pipe) => read_stream_bounded(pipe, COMMAND_CAPTURE_MAX_BYTES).await,
-                    None => StreamCapture::default(),
+                    Some(pipe) => {
+                        read_stream_live(
+                            pipe,
+                            COMMAND_CAPTURE_MAX_BYTES,
+                            crate::command_stream::Pipe::Stderr,
+                            err_sink,
+                        )
+                        .await
+                    }
+                    None => (StreamCapture::default(), None),
                 }
             };
-            let (stdout_cap, stderr_cap, status_res) = tokio::join!(out_fut, err_fut, child.wait());
+            let ((stdout_cap, out_err), (stderr_cap, err_err), status_res) =
+                tokio::join!(out_fut, err_fut, tree.wait());
             let status = status_res?;
-            Ok::<_, std::io::Error>((stdout_cap, stderr_cap, status))
+            Ok::<_, std::io::Error>((stdout_cap, out_err, stderr_cap, err_err, status))
         };
         tokio::pin!(wait_all);
         let timeout_future = tokio::time::sleep(Duration::from_secs(timeout_secs));
@@ -1157,13 +1487,18 @@ pub async fn run_command(
             result = &mut wait_all => result.map_err(ToolError::Io),
         }
     };
-    let (stdout_cap, stderr_cap, status) = match outcome {
-        Ok(triple) => triple,
+    let (stdout_cap, out_err, stderr_cap, err_err, status) = match outcome {
+        Ok(value) => value,
         Err(err) => {
-            kill_child_tree(&mut child).await;
+            let _ = crate::process_tree::stop_tree(&mut tree, Duration::from_secs(2)).await;
             return Err(err);
         }
     };
+    if let Some(read_err) = out_err.or(err_err) {
+        return Err(ToolError::Io(std::io::Error::other(format!(
+            "command pipe read error: {read_err}"
+        ))));
+    }
 
     let success = status.success();
     let exit_code = status.code();
@@ -1177,13 +1512,92 @@ pub async fn run_command(
     .min(effective_output_bytes(ctx.tight_limits));
     let (text, truncated) =
         format_command_for_model(exit_code, success, &stdout_cap, &stderr_cap, byte_budget);
-    Ok(ToolOutcome::Completed(ToolOutput {
-        text,
-        checkpoint_id: None,
-        truncated,
-        diff: None,
-        failed: !success,
-    }))
+    let output = if success {
+        ToolOutput::success(text, None, truncated, None)
+    } else {
+        let code = failure_code_from_status(&status);
+        ToolOutput::failure(text, None, truncated, None, code)
+    };
+    Ok(ToolOutcome::Completed(output))
+}
+
+fn map_spawn_error(err: SpawnError) -> ToolError {
+    match err {
+        SpawnError::EmptyCommand => ToolError::InvalidArguments {
+            tool: "run_command",
+            message: "`command` must not be empty".to_owned(),
+        },
+        SpawnError::Cancelled => ToolError::CommandCancelled,
+        other => ToolError::Denied(other.user_message_ru()),
+    }
+}
+
+pub async fn run_command(
+    ctx: &ToolContext<'_>,
+    command: &str,
+    timeout_secs: Option<u64>,
+    cancellation: Option<&Cancellation>,
+) -> Result<ToolOutcome, ToolError> {
+    run_command_live(ctx, command, timeout_secs, cancellation, None).await
+}
+
+/// Execute an allowed workspace/read-only shell command via [`PreparedSpawn`] and
+/// [`spawn_authorized`], streaming sanitized live chunks to `sink`.
+/// `ConfirmOnce`, `Refuse`, and `Unclassified` commands never spawn through this entry point.
+pub async fn run_command_live(
+    ctx: &ToolContext<'_>,
+    command: &str,
+    timeout_secs: Option<u64>,
+    cancellation: Option<&Cancellation>,
+    sink: Option<crate::command_stream::CommandSink>,
+) -> Result<ToolOutcome, ToolError> {
+    if command.trim().is_empty() {
+        return Err(ToolError::InvalidArguments {
+            tool: "run_command",
+            message: "`command` must not be empty".to_owned(),
+        });
+    }
+    let turn = u64::try_from(ctx.step_id).map_err(|_| {
+        ToolError::Denied("некорректный номер шага для проверки системного доступа".to_owned())
+    })?;
+    let registry = ApprovalRegistry::new();
+    let plan = match prepare_spawn(PrepareRequest {
+        jail: ctx.jail,
+        grants: ctx.grants,
+        session_id: ctx.session_id,
+        turn_id: turn,
+        step_id: ctx.step_id,
+        call_id: "direct",
+        command,
+        ttl: Duration::from_secs(60),
+        now: Instant::now(),
+    }) {
+        Ok(plan) => plan,
+        Err(SpawnError::EmptyCommand) => {
+            return Err(ToolError::InvalidArguments {
+                tool: "run_command",
+                message: "`command` must not be empty".to_owned(),
+            });
+        }
+        Err(err) => return Err(map_spawn_error(err)),
+    };
+
+    // System-impacting commands NEVER spawn via direct non-interactive callers or SessionGrants.
+    if matches!(plan.impact(), Impact::ConfirmOnce(_)) {
+        return Ok(shell_approval_required(command, plan.impact()));
+    }
+    if *plan.policy_decision() == ApprovalDecision::Ask {
+        return Ok(shell_approval_required(command, plan.impact()));
+    }
+    if cancellation.is_some_and(Cancellation::is_cancelled) {
+        return Err(ToolError::CommandCancelled);
+    }
+
+    let permit = registry
+        .issue_ordinary_if_allowed(&plan, Instant::now())
+        .map_err(map_spawn_error)?;
+    let tree = spawn_prepared_command(plan, permit, cancellation)?;
+    wait_command_tree(ctx, tree, timeout_secs, cancellation, sink).await
 }
 
 pub async fn execute_tool_for_pack(
@@ -1193,6 +1607,12 @@ pub async fn execute_tool_for_pack(
     arguments: &Value,
     cancellation: Option<&Cancellation>,
 ) -> Result<ToolOutcome, ToolError> {
+    let ctx = if let (Some(cancellation), None) = (cancellation, ctx.cancellation) {
+        (*ctx).with_cancellation(cancellation)
+    } else {
+        *ctx
+    };
+    let ctx = &ctx;
     if !allowed_pack.allows(name) {
         return Err(ToolError::Denied(format!(
             "tool `{}` is not allowed in the active mode",
@@ -1203,51 +1623,47 @@ pub async fn execute_tool_for_pack(
         ToolName::AnalyzeCsv => {
             let path = required_str(arguments, "path", name)?;
             let summary = analyze_csv(ctx, path)?;
-            Ok(ToolOutcome::Completed(ToolOutput {
-                text: summary.render(),
-                checkpoint_id: None,
-                truncated: summary.truncated_bytes,
-                diff: None,
-                failed: false,
-            }))
+            Ok(ToolOutcome::Completed(ToolOutput::success(
+                summary.render(),
+                None,
+                summary.truncated_bytes,
+                None,
+            )))
         }
         ToolName::ReadFile => {
             let path = required_str(arguments, "path", name)?;
             let start_line = optional_usize(arguments, "start_line", name)?;
             let max_lines = optional_usize(arguments, "max_lines", name)?;
             let result = read_file(ctx, path, start_line, max_lines)?;
-            Ok(ToolOutcome::Completed(ToolOutput {
-                text: result.render(),
-                checkpoint_id: None,
-                truncated: result.truncated,
-                diff: None,
-                failed: false,
-            }))
+            Ok(ToolOutcome::Completed(ToolOutput::success(
+                result.render(),
+                None,
+                result.truncated,
+                None,
+            )))
         }
         ToolName::Glob => {
             let pattern = required_str(arguments, "pattern", name)?;
             let max_results = optional_usize(arguments, "max_results", name)?;
             let result = glob(ctx, pattern, max_results)?;
-            Ok(ToolOutcome::Completed(ToolOutput {
-                text: result.render(),
-                checkpoint_id: None,
-                truncated: result.truncated,
-                diff: None,
-                failed: false,
-            }))
+            Ok(ToolOutcome::Completed(ToolOutput::success(
+                result.render(),
+                None,
+                result.truncated,
+                None,
+            )))
         }
         ToolName::ListDir => {
             let path = arguments.get("path").and_then(Value::as_str);
             let max_entries = optional_usize(arguments, "max_entries", name)?.unwrap_or(100);
             let result =
                 list_dir_impl(ctx.jail, ctx.grants, path, max_entries).map_err(ToolError::Other)?;
-            Ok(ToolOutcome::Completed(ToolOutput {
-                text: result.render(),
-                checkpoint_id: None,
-                truncated: result.truncated,
-                diff: None,
-                failed: false,
-            }))
+            Ok(ToolOutcome::Completed(ToolOutput::success(
+                result.render(),
+                None,
+                result.truncated,
+                None,
+            )))
         }
         ToolName::ProjectMap => {
             let mut limits = MapLimits::default();
@@ -1258,26 +1674,57 @@ pub async fn execute_tool_for_pack(
                 limits.max_chars = limits.max_chars.min(RED_ZONE_MAX_TOOL_OUTPUT_BYTES);
             }
             let map = build_project_map(ctx.jail, ctx.grants, limits);
-            Ok(ToolOutcome::Completed(ToolOutput {
-                text: map.text,
-                checkpoint_id: None,
-                truncated: map.truncated,
-                diff: None,
-                failed: false,
-            }))
+            Ok(ToolOutcome::Completed(ToolOutput::success(
+                map.text,
+                None,
+                map.truncated,
+                None,
+            )))
         }
         ToolName::SearchText => {
             let query = required_str(arguments, "query", name)?;
             let max_results = optional_usize(arguments, "max_results", name)?;
             let case_sensitive = optional_bool(arguments, "case_sensitive", name)?.unwrap_or(true);
             let result = search_text(ctx, query, max_results, case_sensitive)?;
-            Ok(ToolOutcome::Completed(ToolOutput {
-                text: result.render(),
-                checkpoint_id: None,
-                truncated: result.truncated,
-                diff: None,
-                failed: false,
-            }))
+            Ok(ToolOutcome::Completed(ToolOutput::success(
+                result.render(),
+                None,
+                result.truncated,
+                None,
+            )))
+        }
+        ToolName::SystemSnapshot => {
+            if !ctx.grants.allow_system_snapshot() {
+                return Ok(ToolOutcome::ApprovalRequired(ApprovalRequest {
+                    tool: "system_snapshot",
+                    kind: ToolKind::Read,
+                    target: "system_snapshot".to_owned(),
+                    preview: crate::system_snapshot::SYSTEM_SNAPSHOT_PREVIEW_RU.to_owned(),
+                    diff: None,
+                    one_shot_only: false,
+                }));
+            }
+            if cancellation.is_some_and(Cancellation::is_cancelled) {
+                return Err(ToolError::CommandCancelled);
+            }
+            let filter = arguments
+                .get("process_filter")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let rendered = tokio::task::spawn_blocking(move || {
+                crate::system_snapshot::collect_system_snapshot(filter.as_deref())
+            })
+            .await
+            .map_err(|err| ToolError::Other(format!("system_snapshot failed: {err}")))?;
+            if cancellation.is_some_and(Cancellation::is_cancelled) {
+                return Err(ToolError::CommandCancelled);
+            }
+            Ok(ToolOutcome::Completed(ToolOutput::success(
+                rendered,
+                None,
+                false,
+                None,
+            )))
         }
         ToolName::WebFetch => {
             let url = required_str(arguments, "url", name)?;
@@ -1291,13 +1738,12 @@ pub async fn execute_tool_for_pack(
                     WebFetchError::Cancelled => ToolError::CommandCancelled,
                     other => ToolError::Other(other.to_string()),
                 })?;
-            Ok(ToolOutcome::Completed(ToolOutput {
-                text: doc.render_for_model(),
-                checkpoint_id: None,
-                truncated: doc.truncated,
-                diff: None,
-                failed: false,
-            }))
+            Ok(ToolOutcome::Completed(ToolOutput::success(
+                doc.render_for_model(),
+                None,
+                doc.truncated,
+                None,
+            )))
         }
         ToolName::WriteFile => {
             let path = required_str(arguments, "path", name)?;
@@ -1434,17 +1880,16 @@ fn resolve_write_path(
     ctx: &ToolContext<'_>,
     path: &str,
 ) -> Result<(PathBuf, String, ApprovalDecision), ToolError> {
-    let raw_decision = evaluate_tool_policy(ToolKind::Write, path, ctx.grants);
-    let raw_allowed = matches!(raw_decision, ApprovalDecision::Allow);
+    let now = ctx.now.unwrap_or_else(Instant::now);
+    let raw_decision = evaluate_tool_policy_at(ToolKind::Write, path, ctx.grants, now);
     if let ApprovalDecision::Deny(message) = raw_decision {
         return Err(ToolError::Denied(message));
     }
     let resolved = ctx.jail.resolve(path)?;
     let rel = relative_slash_path(ctx.jail.root(), &resolved)?;
-    let decision = match evaluate_tool_policy(ToolKind::Write, &rel, ctx.grants) {
+    let decision = match evaluate_tool_policy_at(ToolKind::Write, &rel, ctx.grants, now) {
         ApprovalDecision::Deny(message) => return Err(ToolError::Denied(message)),
         ApprovalDecision::Allow => ApprovalDecision::Allow,
-        ApprovalDecision::Ask if raw_allowed => ApprovalDecision::Allow,
         ApprovalDecision::Ask => ApprovalDecision::Ask,
     };
     Ok((resolved, rel, decision))
@@ -1501,7 +1946,57 @@ fn prepare_write_content(
     }
 }
 
-fn atomic_write(target: &Path, bytes: &[u8]) -> Result<(), ToolError> {
+#[cfg(test)]
+type AfterSnapshotHook = Box<dyn FnMut(&str)>;
+
+#[cfg(test)]
+thread_local! {
+    static AFTER_SNAPSHOT_HOOK: std::cell::RefCell<Option<AfterSnapshotHook>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+struct AfterSnapshotHookGuard;
+
+#[cfg(test)]
+impl Drop for AfterSnapshotHookGuard {
+    fn drop(&mut self) {
+        AFTER_SNAPSHOT_HOOK.with(|cell| {
+            if let Ok(mut hook) = cell.try_borrow_mut() {
+                *hook = None;
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+fn install_after_snapshot_hook(hook: AfterSnapshotHook) -> AfterSnapshotHookGuard {
+    AFTER_SNAPSHOT_HOOK.with(|cell| {
+        *cell.borrow_mut() = Some(hook);
+    });
+    AfterSnapshotHookGuard
+}
+
+#[cfg(test)]
+fn run_after_snapshot_hook(rel: &str) {
+    AFTER_SNAPSHOT_HOOK.with(|cell| {
+        if let Ok(mut hook) = cell.try_borrow_mut()
+            && let Some(callback) = hook.as_mut()
+        {
+            callback(rel);
+        }
+    });
+}
+
+#[cfg(not(test))]
+fn run_after_snapshot_hook(_rel: &str) {}
+
+fn atomic_write_authorized(
+    ctx: &ToolContext<'_>,
+    rel: &str,
+    target: &Path,
+    bytes: &[u8],
+) -> Result<(), ToolError> {
     let parent = target.parent().ok_or_else(|| {
         ToolError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -1509,6 +2004,7 @@ fn atomic_write(target: &Path, bytes: &[u8]) -> Result<(), ToolError> {
         ))
     })?;
     fs::create_dir_all(parent)?;
+    let mut temp_path = None;
     for _ in 0..128 {
         let id = NEXT_IO_ID.fetch_add(1, Ordering::Relaxed);
         let temp = parent.join(format!(".hubneuro-write-{}-{}.tmp", std::process::id(), id));
@@ -1522,23 +2018,34 @@ fn atomic_write(target: &Path, bytes: &[u8]) -> Result<(), ToolError> {
                     .write_all(bytes)
                     .and_then(|_| file.flush())
                     .and_then(|_| file.sync_all());
+                drop(file);
                 if let Err(err) = result {
                     let _ = fs::remove_file(&temp);
                     return Err(ToolError::Io(err));
                 }
-                if let Err(err) = fs::rename(&temp, target) {
-                    let _ = fs::remove_file(&temp);
-                    return Err(ToolError::Io(err));
-                }
-                return Ok(());
+                temp_path = Some(temp);
+                break;
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(ToolError::Io(err)),
         }
     }
-    Err(ToolError::Other(
-        "could not allocate a temporary file for atomic write".to_owned(),
-    ))
+    let temp = temp_path.ok_or_else(|| {
+        ToolError::Other("could not allocate a temporary file for atomic write".to_owned())
+    })?;
+    let commit_gate = ctx.grants.lock_live_commit();
+    if let Err(err) = ensure_write_still_authorized(ctx, rel) {
+        let _ = fs::remove_file(&temp);
+        drop(commit_gate);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&temp, target) {
+        let _ = fs::remove_file(&temp);
+        drop(commit_gate);
+        return Err(ToolError::Io(err));
+    }
+    drop(commit_gate);
+    Ok(())
 }
 
 fn workspace_files(ctx: &ToolContext<'_>) -> Result<Vec<String>, ToolError> {
@@ -1939,22 +2446,6 @@ impl StreamCapture {
     }
 }
 
-async fn read_stream_bounded<R: AsyncRead + Unpin>(
-    mut reader: R,
-    max_total_bytes: usize,
-) -> StreamCapture {
-    let mut cap = StreamCapture::default();
-    let mut buf = [0u8; 8192];
-    loop {
-        match reader.read(&mut buf).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => cap.push_chunk(&buf[..n], max_total_bytes),
-        }
-    }
-    cap.finish();
-    cap
-}
-
 fn is_diagnostic_line(line: &str) -> bool {
     let trimmed = line.trim();
     if trimmed.is_empty() {
@@ -2146,86 +2637,215 @@ fn truncate_output_with_limit(bytes: &[u8], max_bytes: usize) -> (String, bool) 
     (text, true)
 }
 
-fn build_shell_command(command: &str) -> Command {
+/// Builds the canonical [`CommandSpec`] matching the shell used by `run_command_live`.
+///
+/// On Windows, the UTF-8 console encoding preamble is applied only when spawning
+/// so ordinary commands are not misclassified as `$`-prefixed shell scripts.
+pub fn build_shell_command_spec(command: &str, jail: &WorkspaceJail) -> CommandSpec {
     #[cfg(windows)]
-    {
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let mut process = Command::new("powershell.exe");
-        process.args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            &format!(
-                "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
-                 $OutputEncoding = [System.Text.UTF8Encoding]::new($false); \
-                 {command}"
-            ),
-        ]);
-        process.creation_flags(CREATE_NO_WINDOW);
-        process
-    }
+    let (executable, argv) = (
+        PathBuf::from("powershell.exe"),
+        vec![
+            std::ffi::OsString::from("-NoProfile"),
+            std::ffi::OsString::from("-NonInteractive"),
+            std::ffi::OsString::from("-Command"),
+            std::ffi::OsString::from(command),
+        ],
+    );
     #[cfg(not(windows))]
-    {
-        let mut process = Command::new("sh");
-        #[cfg(unix)]
-        {
-            // Spawn in a dedicated process group so cancel/timeout terminates children too.
-            process.process_group(0);
-        }
-        process.arg("-c").arg(command);
-        process
+    let (executable, argv) = (
+        PathBuf::from("sh"),
+        vec![
+            std::ffi::OsString::from("-c"),
+            std::ffi::OsString::from(command),
+        ],
+    );
+    CommandSpec {
+        executable,
+        argv,
+        cwd: jail.root().to_path_buf(),
+        script_rev: compute_script_rev(command, jail),
+        env_digest: compute_env_digest(),
     }
 }
 
-async fn kill_child_tree(child: &mut tokio::process::Child) {
-    #[cfg(windows)]
-    {
-        if let Some(pid) = child.id() {
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            let mut killer = Command::new("taskkill");
-            killer
-                .args(["/T", "/F", "/PID", &pid.to_string()])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .creation_flags(CREATE_NO_WINDOW);
-            let _ = killer.status().await;
+fn compute_env_digest() -> Digest {
+    let mut entries: Vec<(Vec<u8>, Vec<u8>)> = std::env::vars_os()
+        .map(|(k, v)| {
+            (
+                k.as_encoded_bytes().to_vec(),
+                v.as_encoded_bytes().to_vec(),
+            )
+        })
+        .collect();
+    entries.sort_unstable();
+    let mut buf = Vec::new();
+    buf.extend_from_slice(b"hubneuro.env.v1\0");
+    for (k, v) in entries {
+        buf.extend_from_slice(&(k.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&k);
+        buf.extend_from_slice(&(v.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&v);
+    }
+    digest_bytes(&buf)
+}
+
+fn compute_script_rev(command: &str, jail: &WorkspaceJail) -> Option<Rev> {
+    let token = first_command_token(command)?;
+    let lower = token.to_ascii_lowercase();
+    let is_script = [".ps1", ".bat", ".cmd", ".sh", ".zsh", ".fish"]
+        .iter()
+        .any(|ext| lower.ends_with(ext));
+    if !is_script {
+        return None;
+    }
+    let resolved = jail.resolve(&token).ok()?;
+    let meta = match fs::symlink_metadata(&resolved) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Some(Rev::Missing),
+        Err(_) => return None,
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > SCRIPT_REV_MAX_BYTES {
+        return None;
+    }
+    let mut file = fs::File::open(&resolved).ok()?;
+    let mut bytes = Vec::new();
+    let mut taken = std::io::Read::take(&mut file, SCRIPT_REV_MAX_BYTES.saturating_add(1));
+    std::io::Read::read_to_end(&mut taken, &mut bytes).ok()?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > SCRIPT_REV_MAX_BYTES {
+        return None;
+    }
+    Some(Rev::Present(digest_bytes(&bytes)))
+}
+
+fn first_command_token(command: &str) -> Option<String> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut chars = trimmed.chars();
+    let first = chars.next()?;
+    if first == '"' || first == '\'' {
+        let mut out = String::new();
+        for ch in chars {
+            if ch == first {
+                break;
+            }
+            out.push(ch);
+        }
+        (!out.is_empty()).then_some(out)
+    } else {
+        let token = trimmed.split_whitespace().next()?;
+        (!token.is_empty()).then(|| token.to_owned())
+    }
+}
+
+fn surface_label_ru(surface: Surface) -> &'static str {
+    match surface {
+        Surface::Registry => "реестр Windows",
+        Surface::Driver => "драйверы Windows",
+        Surface::UserPath => "переменные среды пользователя (PATH)",
+        Surface::MachinePath => "системные переменные среды (Machine PATH)",
+        Surface::Store => "приложения Windows Store / winget",
+        Surface::CodePage => "кодовая страница системы",
+        Surface::Security => "параметры безопасности, ACL и права",
+        Surface::Services => "системные службы Windows",
+        Surface::UnknownShell => "вложенная или закодированная оболочка",
+    }
+}
+
+fn shell_approval_required(command: &str, impact: Impact) -> ToolOutcome {
+    let redacted = redact_secrets(command);
+    let preview = match impact {
+        Impact::ConfirmOnce(surface) => format!(
+            "{SYSTEM_IMPACT_WARNING_RU}\nОбласть риска: {}.\n$ {redacted}",
+            surface_label_ru(surface)
+        ),
+        Impact::Unclassified => format!("{SYSTEM_IMPACT_WARNING_RU}\n$ {redacted}"),
+        _ => format!("$ {redacted}"),
+    };
+    ToolOutcome::ApprovalRequired(ApprovalRequest {
+        tool: ToolName::RunCommand.as_str(),
+        kind: ToolKind::Shell,
+        target: command.to_owned(),
+        preview,
+        diff: None,
+        one_shot_only: matches!(impact, Impact::ConfirmOnce(_) | Impact::Unclassified),
+    })
+}
+
+async fn read_stream_live<R: AsyncRead + Unpin>(
+    mut reader: R,
+    max_total_bytes: usize,
+    pipe: crate::command_stream::Pipe,
+    sink: Option<crate::command_stream::CommandSink>,
+) -> (StreamCapture, Option<String>) {
+    let mut capture = StreamCapture::default();
+    let mut sanitizer = crate::command_stream::StreamingSanitizer::new();
+    let mut buf = [0u8; 4096];
+    let mut read_err: Option<String> = None;
+    let mut flush_tick = tokio::time::interval(crate::command_stream::COMMAND_CHUNK_FLUSH_INTERVAL);
+    flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Consume Tokio's immediate first tick so the first flush happens after one full interval.
+    flush_tick.tick().await;
+    loop {
+        tokio::select! {
+            result = reader.read(&mut buf) => {
+                match result {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let slice = &buf[..n];
+                        capture.push_chunk(slice, max_total_bytes);
+                        if let Some(s) = sink.as_ref()
+                            && let Some(chunk) = sanitizer.push_bytes(slice, std::time::Instant::now())
+                        {
+                            s.try_emit(pipe, chunk);
+                        }
+                    }
+                    Err(err) => {
+                        read_err = Some(err.to_string());
+                        break;
+                    }
+                }
+            }
+            _ = flush_tick.tick(), if sink.is_some() => {
+                if let Some(s) = sink.as_ref()
+                    && let Some(chunk) = sanitizer.flush_ready(std::time::Instant::now())
+                {
+                    s.try_emit(pipe, chunk);
+                }
+            }
         }
     }
-    #[cfg(unix)]
+    capture.finish();
+    if let Some(s) = sink.as_ref()
+        && let Some(tail) = sanitizer.finish()
     {
-        if let Some(pid) = child.id() {
-            let mut killer = Command::new("kill");
-            killer
-                .args(["-KILL", "--", &format!("-{pid}")])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            let _ = killer.status().await;
-        }
+        s.try_emit(pipe, tail);
     }
-    let _ = child.kill().await;
+    (capture, read_err)
 }
 
 async fn wait_for_cancel(cancellation: Option<&Cancellation>) {
     if let Some(cancellation) = cancellation {
-        let mut receiver = cancellation.subscribe();
-        if *receiver.borrow() {
-            return;
-        }
-        loop {
-            match receiver.changed().await {
-                Ok(()) => {
-                    if *receiver.borrow() {
-                        return;
-                    }
-                }
-                Err(_) => std::future::pending::<()>().await,
-            }
-        }
+        cancellation.cancelled().await;
     } else {
-        std::future::pending::<()>().await
+        std::future::pending::<()>().await;
     }
+}
+
+fn failure_code_from_status(status: &std::process::ExitStatus) -> FailureCode {
+    if let Some(code) = status.code() {
+        return FailureCode::Exit(code);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt as _;
+        if let Some(sig) = status.signal() {
+            return FailureCode::Signal(sig);
+        }
+    }
+    FailureCode::Other
 }
 
 fn required_str<'a>(
@@ -2381,11 +3001,15 @@ mod tests {
                 "read_file",
                 "run_command",
                 "search_text",
+                "system_snapshot",
                 "web_fetch",
                 "write_file"
             ]
         );
         assert!(tool_definitions_for(ToolPack::None).is_empty());
+        let sys_defs = tool_definitions_for(ToolPack::SystemRead);
+        assert_eq!(sys_defs.len(), 1);
+        assert_eq!(sys_defs[0]["function"]["name"], "system_snapshot");
         let web_defs = tool_definitions_for(ToolPack::Web);
         let web_names: Vec<&str> = web_defs
             .iter()
@@ -2731,5 +3355,251 @@ mod tests {
 
         let invalid = execute_tool_json(&ctx, "read_file", "not json", None).await;
         assert!(matches!(invalid, Err(ToolError::InvalidJson(_))));
+    }
+
+    #[tokio::test]
+    async fn system_impact_refuses_protected_surfaces_even_with_wildcard_grant() {
+        let workspace = TestWorkspace::new("system_impact_refuse");
+        let (jail, storage, session_id) = setup(&workspace, Profile::Code);
+        let mut grants = SessionGrants::new();
+        grants.set(ToolKind::Shell, "*");
+        let ctx = context(&jail, &storage, session_id, Profile::Code, &grants);
+
+        let refused_commands = [
+            "reg add HKCU\\Software\\Test /v Flag /d 1",
+            "takeown /f somefile.txt",
+            "chcp 65001",
+            "setx /M PATH C:\\Extra",
+            "pnputil /add-driver test.inf",
+            "echo ok && reg delete HKCU\\Software\\Test",
+        ];
+        for command in refused_commands {
+            let err = run_command_live(&ctx, command, Some(1), None, None)
+                .await
+                .expect_err("refused surface must not spawn");
+            match err {
+                ToolError::Denied(msg) => {
+                    assert!(
+                        msg.contains("администратора") && msg.contains("takeown"),
+                        "expected clear RU refusal message, got: {msg}"
+                    );
+                }
+                other => panic!("expected Denied for `{command}`, got: {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn system_impact_never_inherits_session_grants_for_confirm_once_or_unclassified() {
+        let workspace = TestWorkspace::new("system_impact_confirm");
+        workspace.write("custom.sh", b"echo should-not-run\n");
+        let (jail, storage, session_id) = setup(&workspace, Profile::Code);
+        let mut grants = SessionGrants::new();
+        grants.set(ToolKind::Shell, "*");
+        let ctx = context(&jail, &storage, session_id, Profile::Code, &grants);
+
+        // ConfirmOnce never inherits wildcard SessionGrants via direct non-interactive calls
+        // or via ApprovalRegistry::issue_ordinary_if_allowed.
+        let mut registry = ApprovalRegistry::new();
+        let err_or_ask = prepare_command_for_agent(
+            &ctx,
+            &mut registry,
+            1,
+            "c-setx",
+            "setx HUBNEURO_TEST_VAR 1",
+            Duration::from_secs(60),
+            Instant::now(),
+        );
+        let expected_pending = match err_or_ask {
+            Ok(PreparedCommand::NeedsApproval { plan, view }) => {
+                assert_eq!(
+                    view.kind,
+                    crate::security::ApprovalKind::SystemOnce(Surface::UserPath)
+                );
+                assert!(
+                    view.safe_preview.contains(SYSTEM_IMPACT_WARNING_RU),
+                    "missing RU warning banner: {}",
+                    view.safe_preview
+                );
+                assert!(registry.issue_ordinary_if_allowed(&plan, Instant::now()).is_err());
+                1
+            }
+            Ok(PreparedCommand::Ready { .. }) => {
+                panic!("setx must never inherit wildcard SessionGrants")
+            }
+            Err(ToolError::Denied(msg)) => {
+                // On hosts without `setx` in PATH, prepare fails closed before registering pending.
+                assert!(
+                    msg.contains("Программа не найдена") || msg.contains("заблокирована"),
+                    "unexpected denial message: {msg}"
+                );
+                assert_eq!(registry.pending_len(), 0);
+                0
+            }
+            Err(other) => panic!("unexpected error for setx: {other:?}"),
+        };
+        assert_eq!(registry.pending_len(), expected_pending);
+
+        // Unclassified opaque script is strictly refused even with wildcard grant.
+        let err = run_command_live(&ctx, "./custom.sh", Some(1), None, None)
+            .await
+            .expect_err("opaque script must fail closed");
+        assert!(matches!(err, ToolError::Denied(_)), "got: {err:?}");
+
+        // Script revision is captured deterministically for workspace scripts.
+        let script_spec = build_shell_command_spec("./custom.sh", &jail);
+        assert!(matches!(script_spec.script_rev, Some(Rev::Present(_))));
+        let plain_spec = build_shell_command_spec("echo hello", &jail);
+        assert_eq!(plain_spec.script_rev, None);
+
+        // Unclassified opaque script must not register in ApprovalRegistry.
+        let err = prepare_command_for_agent(
+            &ctx,
+            &mut registry,
+            1,
+            "c-script",
+            "./custom.sh",
+            Duration::from_secs(60),
+            Instant::now(),
+        );
+        assert!(matches!(err, Err(ToolError::Denied(_))));
+        assert_eq!(registry.pending_len(), expected_pending);
+    }
+
+    fn assert_no_orphaned_write_temps(workspace: &TestWorkspace) {
+        for entry in fs::read_dir(&workspace.path).expect("read workspace entries") {
+            let entry = entry.expect("workspace entry");
+            let name = entry.file_name().to_string_lossy().into_owned();
+            assert!(
+                !(name.starts_with(".hubneuro-write-") && name.ends_with(".tmp")),
+                "orphaned temp file left behind: {name}"
+            );
+        }
+    }
+
+    fn run_post_snapshot_revocation_write() {
+        let workspace = TestWorkspace::new("revoke-post-snapshot-write");
+        workspace.write("a.txt", b"old-write\n");
+        let (jail, storage, session_id) = setup(&workspace, Profile::Code);
+        let controller = crate::security::LiveGrantsController::new(1);
+        let mut grants = SessionGrants::new();
+        grants.set_trust_level(crate::security::TrustLevel::WorkspaceAuto);
+        grants.attach_live_guard(controller.guard());
+        let budget = std::sync::Mutex::new(crate::security::WorkspaceAutoBudget::default());
+        let ctx = context(&jail, &storage, session_id, Profile::Code, &grants)
+            .with_auto_write_budget(&budget);
+
+        let wake = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let done = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let revoker_controller = controller.clone();
+        let revoker_wake = std::sync::Arc::clone(&wake);
+        let revoker_done = std::sync::Arc::clone(&done);
+        let revoker = std::thread::spawn(move || {
+            revoker_wake.wait();
+            revoker_controller.bump();
+            revoker_done.wait();
+        });
+        let hook_wake = std::sync::Arc::clone(&wake);
+        let hook_done = std::sync::Arc::clone(&done);
+        let hook_guard = install_after_snapshot_hook(Box::new(move |_rel| {
+            hook_wake.wait();
+            hook_done.wait();
+        }));
+
+        let err = write_file(&ctx, "a.txt", "new-write\n").expect_err("revoked write must fail");
+        drop(hook_guard);
+        revoker.join().expect("revoker thread joins");
+
+        assert!(matches!(err, ToolError::Denied(_)), "got: {err:?}");
+        assert_eq!(workspace.read("a.txt"), b"old-write\n");
+        assert_no_orphaned_write_temps(&workspace);
+        assert!(
+            storage
+                .list_checkpoints(session_id)
+                .expect("list checkpoints")
+                .is_empty(),
+            "checkpoint must be removed after rejected atomic write"
+        );
+    }
+
+    fn run_post_snapshot_revocation_patch() {
+        let workspace = TestWorkspace::new("revoke-post-snapshot-patch");
+        workspace.write("b.txt", b"old-patch\n");
+        let (jail, storage, session_id) = setup(&workspace, Profile::Code);
+        let controller = crate::security::LiveGrantsController::new(1);
+        let mut grants = SessionGrants::new();
+        grants.set_trust_level(crate::security::TrustLevel::WorkspaceAuto);
+        grants.attach_live_guard(controller.guard());
+        let budget = std::sync::Mutex::new(crate::security::WorkspaceAutoBudget::default());
+        let ctx = context(&jail, &storage, session_id, Profile::Code, &grants)
+            .with_auto_write_budget(&budget);
+
+        let wake = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let done = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let revoker_controller = controller.clone();
+        let revoker_wake = std::sync::Arc::clone(&wake);
+        let revoker_done = std::sync::Arc::clone(&done);
+        let revoker = std::thread::spawn(move || {
+            revoker_wake.wait();
+            revoker_controller.bump();
+            revoker_done.wait();
+        });
+        let hook_wake = std::sync::Arc::clone(&wake);
+        let hook_done = std::sync::Arc::clone(&done);
+        let hook_guard = install_after_snapshot_hook(Box::new(move |_rel| {
+            hook_wake.wait();
+            hook_done.wait();
+        }));
+
+        let err = apply_patch(&ctx, "b.txt", "old-patch", "new-patch")
+            .expect_err("revoked patch must fail");
+        drop(hook_guard);
+        revoker.join().expect("revoker thread joins");
+
+        assert!(matches!(err, ToolError::Denied(_)), "got: {err:?}");
+        assert_eq!(workspace.read("b.txt"), b"old-patch\n");
+        assert_no_orphaned_write_temps(&workspace);
+        assert!(
+            storage
+                .list_checkpoints(session_id)
+                .expect("list checkpoints")
+                .is_empty(),
+            "checkpoint must be removed after rejected atomic patch"
+        );
+    }
+
+    #[test]
+    fn revoke_after_sqlite_snapshot_before_atomic_rename_blocks_write_and_patch() {
+        run_post_snapshot_revocation_write();
+        run_post_snapshot_revocation_patch();
+    }
+
+    #[test]
+    fn commit_gate_serializes_in_flight_rename_and_concurrent_bump() {
+        let controller = crate::security::LiveGrantsController::new(10);
+        let guard = controller.guard();
+        let commit_guard = guard.lock_for_commit();
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let bump_controller = controller.clone();
+        let handle = std::thread::spawn(move || {
+            let _ = entered_tx.send(());
+            bump_controller.bump();
+            let _ = done_tx.send(());
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("bump worker entered");
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(80)).is_err(),
+            "bump must wait while commit guard is held"
+        );
+        drop(commit_guard);
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("bump completes after commit guard drop");
+        handle.join().expect("bump worker joins");
+        assert_eq!(controller.current_epoch(), 11);
     }
 }

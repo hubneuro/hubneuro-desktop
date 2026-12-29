@@ -7,17 +7,22 @@ SELF_PATH="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOUR
 
 OUT_PATH=""
 DO_CHECK=0
+PLATFORM_TRIPLE=""
 
 usage() {
   cat <<'EOF'
-usage: scripts/generate-sbom.sh [--check] [--out <PATH>]
+usage: scripts/generate-sbom.sh [--check] [--out <PATH>] [--platform <TRIPLE>]
 
 Options:
-  --check       Audit third-party crate licenses, ensure no tracked binaries
-                exist in git, and verify byte-for-byte deterministic output
-                with SOURCE_DATE_EPOCH=0.
-  --out <PATH>  Write CycloneDX 1.5 JSON SBOM to PATH.
-  -h, --help    Show this help message.
+  --check              Audit third-party licenses, detect tracked binaries by
+                       extension and magic bytes, validate CycloneDX 1.5 schema
+                       and dependency graph, and verify deterministic output
+                       with SOURCE_DATE_EPOCH=0.
+  --out <PATH>         Write validated CycloneDX 1.5 JSON SBOM to PATH
+                       (always runs license, binary, and schema checks).
+  --platform <TRIPLE>  Explicitly narrow `cargo metadata` to one target triple.
+                       No silent host-only fallback is ever performed.
+  -h, --help           Show this help message.
 
 Environment:
   SOURCE_DATE_EPOCH  Unix timestamp (seconds, non-negative integer) used for
@@ -37,6 +42,14 @@ while [[ $# -gt 0 ]]; do
         exit 2
       fi
       OUT_PATH="$2"
+      shift 2
+      ;;
+    --platform)
+      if [[ $# -lt 2 || -z "$2" ]]; then
+        echo "error: --platform requires a target triple" >&2
+        exit 2
+      fi
+      PLATFORM_TRIPLE="$2"
       shift 2
       ;;
     -h|--help)
@@ -61,15 +74,15 @@ if [[ -n "$OUT_PATH" && "$OUT_PATH" != /* ]]; then
 fi
 
 if ! command -v python3 >/dev/null 2>&1; then
-  echo "error: python3 is required" >&2
+  echo "error: python3 (>= 3.11) is required" >&2
+  exit 2
+fi
+if ! python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)'; then
+  echo "error: python3 >= 3.11 is required for tomllib (found $(python3 --version 2>&1))" >&2
   exit 2
 fi
 if ! command -v cargo >/dev/null 2>&1; then
   echo "error: cargo is required" >&2
-  exit 2
-fi
-if ! command -v rustc >/dev/null 2>&1; then
-  echo "error: rustc is required" >&2
   exit 2
 fi
 
@@ -84,31 +97,31 @@ trap cleanup EXIT
 run_cargo_metadata() {
   local meta_out="$1"
   local meta_err="$TMP_DIR/cargo-metadata.err"
-  local host_triple=""
-  host_triple="$(rustc -vV | sed -n 's/^host: //p')"
-
-  if cargo metadata --format-version 1 --locked --offline >"$meta_out" 2>"$meta_err"; then
-    printf 'all\n'
+  local -a cmd=(cargo metadata --format-version 1 --locked --offline)
+  if [[ -n "$PLATFORM_TRIPLE" ]]; then
+    cmd+=(--filter-platform "$PLATFORM_TRIPLE")
+  fi
+  if "${cmd[@]}" >"$meta_out" 2>"$meta_err"; then
     return 0
   fi
-
-  if [[ -n "$host_triple" ]] && grep -qE '(--offline|failed to download)' "$meta_err"; then
-    if cargo metadata --format-version 1 --locked --offline --filter-platform "$host_triple" >"$meta_out" 2>"$meta_err"; then
-      printf '%s\n' "$host_triple"
-      return 0
-    fi
-  fi
-
   cat "$meta_err" >&2
+  if [[ -z "$PLATFORM_TRIPLE" ]]; then
+    echo "FAIL: offline full-graph cargo metadata failed; silent host-only fallback is disabled." >&2
+    echo "  Run 'cargo fetch --locked' to populate all locked crates, or pass an explicit '--platform <TRIPLE>'." >&2
+  else
+    echo "FAIL: offline cargo metadata failed for explicit platform '$PLATFORM_TRIPLE'." >&2
+    echo "  Run 'cargo fetch --locked --target $PLATFORM_TRIPLE' or fix the offline cache." >&2
+  fi
   return 1
 }
 
-if [[ "$DO_CHECK" -eq 1 || -n "$OUT_PATH" ]]; then
-  META_JSON="$TMP_DIR/metadata.json"
-  PLATFORM_SCOPE="$(run_cargo_metadata "$META_JSON")"
+PLATFORM_SCOPE="${PLATFORM_TRIPLE:-all}"
+META_JSON="$TMP_DIR/metadata.json"
+run_cargo_metadata "$META_JSON"
 
-  python3 - "$ROOT" "$META_JSON" "$PLATFORM_SCOPE" "$DO_CHECK" "$OUT_PATH" <<'PYEOF'
+python3 - "$ROOT" "$META_JSON" "$PLATFORM_SCOPE" "$DO_CHECK" "$OUT_PATH" <<'PYEOF'
 import datetime
+import hashlib
 import json
 import os
 import re
@@ -154,6 +167,11 @@ BINARY_EXTENSIONS = (
     ".dmg",
     ".pkg",
     ".appimage",
+    ".zip",
+    ".tar",
+    ".tgz",
+    ".gz",
+    ".7z",
 )
 
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -198,7 +216,6 @@ def evaluate_spdx(expr: str) -> tuple[bool, list[str]]:
     if not tokens:
         raise ValueError("empty SPDX expression")
     idx = 0
-    rejected: list[str] = []
 
     def peek() -> str | None:
         return tokens[idx] if idx < len(tokens) else None
@@ -210,8 +227,7 @@ def evaluate_spdx(expr: str) -> tuple[bool, list[str]]:
         return tok
 
     def parse_or() -> tuple[bool, list[str]]:
-        left_ok, left_rej = parse_and()
-        results = [(left_ok, left_rej)]
+        results = [parse_and()]
         while peek() == "OR":
             consume()
             results.append(parse_and())
@@ -263,9 +279,76 @@ def evaluate_spdx(expr: str) -> tuple[bool, list[str]]:
     ok, rej = parse_or()
     if idx != len(tokens):
         raise ValueError(f"unexpected trailing token {tokens[idx]!r} in SPDX expression: {expr!r}")
-    if not ok:
-        rejected.extend(rej)
-    return ok, sorted(set(rejected))
+    return ok, sorted(set(rej))
+
+
+def detect_binary_magic(full_path: str) -> str | None:
+    try:
+        with open(full_path, "rb") as f:
+            head = f.read(512)
+    except OSError:
+        return None
+    if len(head) >= 64 and head.startswith(b"MZ"):
+        pe_off = int.from_bytes(head[0x3C:0x40], "little")
+        if 0 <= pe_off <= len(head) - 4 and head[pe_off:pe_off + 4] == b"PE\x00\x00":
+            return "PE"
+        if pe_off > len(head) - 4:
+            try:
+                with open(full_path, "rb") as f:
+                    f.seek(pe_off)
+                    if f.read(4) == b"PE\x00\x00":
+                        return "PE"
+            except OSError:
+                return None
+    if head.startswith(b"\x7fELF"):
+        return "ELF"
+    if head[:4] in (
+        b"\xfe\xed\xfa\xce",
+        b"\xfe\xed\xfa\xcf",
+        b"\xce\xfa\xed\xfe",
+        b"\xcf\xfa\xed\xfe",
+        b"\xca\xfe\xba\xbe",
+    ):
+        return "Mach-O"
+    if head.startswith((b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")):
+        return "ZIP"
+    if head.startswith(b"\x1f\x8b"):
+        return "GZIP"
+    if len(head) >= 262 and head[257:262] == b"ustar":
+        return "TAR"
+    return None
+
+
+def validate_cyclonedx(bom: dict) -> None:
+    if bom.get("bomFormat") != "CycloneDX":
+        raise ValueError(f"invalid bomFormat: {bom.get('bomFormat')!r}")
+    if bom.get("specVersion") != "1.5":
+        raise ValueError(f"invalid specVersion: {bom.get('specVersion')!r}")
+    if bom.get("version") != 1:
+        raise ValueError(f"invalid version: {bom.get('version')!r}")
+    refs: set[str] = set()
+    meta_comp = bom.get("metadata", {}).get("component", {})
+    meta_ref = meta_comp.get("bom-ref")
+    if meta_ref:
+        refs.add(meta_ref)
+    for comp in bom.get("components", []):
+        ref = comp.get("bom-ref")
+        if not ref:
+            raise ValueError(f"component missing bom-ref: {comp.get('name')!r}")
+        if ref in refs:
+            raise ValueError(f"duplicate bom-ref: {ref!r}")
+        refs.add(ref)
+    dep_refs_seen: set[str] = set()
+    for dep in bom.get("dependencies", []):
+        dref = dep.get("ref")
+        if dref not in refs:
+            raise ValueError(f"dependency ref not found in components: {dref!r}")
+        if dref in dep_refs_seen:
+            raise ValueError(f"duplicate dependency entry for ref: {dref!r}")
+        dep_refs_seen.add(dref)
+        for target in dep.get("dependsOn", []):
+            if target not in refs:
+                raise ValueError(f"dependsOn target not found in components: {target!r} (from {dref!r})")
 
 
 epoch = parse_source_date_epoch()
@@ -279,8 +362,10 @@ ws_pkg = workspace_toml.get("workspace", {}).get("package", {})
 app_version = str(ws_pkg.get("version", "0.0.0"))
 app_license = str(ws_pkg.get("license", "")).strip()
 
-with open(os.path.join(root, "Cargo.lock"), "rb") as f:
-    lock_data = tomllib.load(f)
+lock_path = os.path.join(root, "Cargo.lock")
+lock_bytes = open(lock_path, "rb").read()
+cargo_lock_sha256 = hashlib.sha256(lock_bytes).hexdigest()
+lock_data = tomllib.loads(lock_bytes.decode("utf-8"))
 lock_packages = lock_data.get("package", [])
 lock_by_key: dict[tuple[str, str, str | None], dict] = {}
 for pkg in lock_packages:
@@ -293,14 +378,12 @@ with open(meta_path, "r", encoding="utf-8") as f:
 ws_ids = set(meta.get("workspace_members", []))
 packages = meta.get("packages", [])
 
-if platform_scope != "all":
-    missing_count = max(0, len(lock_packages) - len(packages))
-    print(
-        f"NOTE: offline cache lacks non-host crates; audited platform graph "
-        f"'{platform_scope}' ({len(packages)}/{len(lock_packages)} Cargo.lock packages, "
-        f"{missing_count} non-host/unused lock entries not cached offline).",
-        file=sys.stderr,
-    )
+meta_keys = {(p["name"], p["version"], p.get("source")) for p in packages}
+excluded_lock = sorted(
+    f"{p['name']}@{p['version']}"
+    for p in lock_packages
+    if (p["name"], p["version"], p.get("source")) not in meta_keys
+)
 
 errors: list[str] = []
 components: list[dict] = []
@@ -310,12 +393,14 @@ third_party_count = 0
 workspace_count = 0
 
 seen_bom_refs: set[str] = set()
+pkg_id_to_bom_ref: dict[str, str] = {}
 
-for pkg in packages:
+for pkg in sorted(packages, key=lambda p: (p["name"], p["version"], str(p.get("source") or ""), p["id"])):
     name = pkg["name"]
     version = pkg["version"]
     source = pkg.get("source")
-    is_workspace = pkg["id"] in ws_ids
+    pkg_id = pkg["id"]
+    is_workspace = pkg_id in ws_ids
     if is_workspace:
         workspace_count += 1
     else:
@@ -329,17 +414,16 @@ for pkg in packages:
         normalized = normalize_spdx(raw_license)
         unique_licenses.add(normalized)
         licenses_field.append({"expression": normalized})
-        if do_check:
-            try:
-                ok, bad_ids = evaluate_spdx(raw_license)
-            except ValueError as exc:
-                errors.append(f"{name} {version}: invalid license expression {raw_license!r} ({exc})")
-            else:
-                if not ok:
-                    errors.append(
-                        f"{name} {version}: disallowed license {raw_license!r} "
-                        f"(non-allowlisted: {', '.join(bad_ids)})"
-                    )
+        try:
+            ok, bad_ids = evaluate_spdx(raw_license)
+        except ValueError as exc:
+            errors.append(f"{name} {version}: invalid license expression {raw_license!r} ({exc})")
+        else:
+            if not ok:
+                errors.append(
+                    f"{name} {version}: disallowed license {raw_license!r} "
+                    f"(non-allowlisted: {', '.join(bad_ids)})"
+                )
     elif license_file:
         audited = AUDITED_LICENSE_FILES.get((name, version))
         if audited is not None:
@@ -376,13 +460,25 @@ for pkg in packages:
     comp_type = "application" if (is_workspace and has_bin and not has_lib) else "library"
 
     purl = f"pkg:cargo/{name}@{version}"
+    source_id = (
+        source
+        if (source and not source.startswith("path+"))
+        else f"workspace:{name}@{version}"
+    )
     bom_ref = purl
     if bom_ref in seen_bom_refs:
+        suffix = hashlib.sha256(source_id.encode("utf-8")).hexdigest()[:8]
+        bom_ref = f"{purl}?src={suffix}"
         idx = 2
-        while f"{purl}?dup={idx}" in seen_bom_refs:
+        while bom_ref in seen_bom_refs:
+            bom_ref = f"{purl}?src={suffix}-{idx}"
             idx += 1
-        bom_ref = f"{purl}?dup={idx}"
     seen_bom_refs.add(bom_ref)
+    pkg_id_to_bom_ref[pkg_id] = bom_ref
+
+    props = [{"name": "hubneuro:source_id", "value": source_id}]
+    if is_workspace:
+        props.append({"name": "hubneuro:origin", "value": "workspace"})
 
     component: dict = {
         "type": comp_type,
@@ -390,32 +486,59 @@ for pkg in packages:
         "name": name,
         "version": version,
         "purl": purl,
+        "properties": props,
     }
     if licenses_field:
         component["licenses"] = licenses_field
     if hashes_field:
         component["hashes"] = hashes_field
-    if is_workspace:
-        component["properties"] = [{"name": "hubneuro:origin", "value": "workspace"}]
 
     components.append(component)
 
 components.sort(key=lambda c: (c["name"], c["version"], c["bom-ref"]))
 
-if do_check:
-    tracked_raw = subprocess.check_output(["git", "ls-files", "-z"], cwd=root)
-    tracked_files = [
-        item.decode("utf-8", "surrogateescape")
-        for item in tracked_raw.split(b"\0")
-        if item
-    ]
-    bad_binaries = sorted(
-        path for path in tracked_files if path.lower().endswith(BINARY_EXTENSIONS)
+# Build real CycloneDX 1.5 dependency graph edges from cargo metadata `resolve.nodes`.
+dependencies: list[dict] = []
+resolve = meta.get("resolve") or {}
+resolve_nodes = resolve.get("nodes") or []
+ws_bom_refs = sorted(pkg_id_to_bom_ref[wid] for wid in ws_ids if wid in pkg_id_to_bom_ref)
+meta_bom_ref = f"hubneuro-desktop@{app_version}"
+if ws_bom_refs:
+    dependencies.append({"ref": meta_bom_ref, "dependsOn": ws_bom_refs})
+
+for node in resolve_nodes:
+    nid = node.get("id")
+    src_ref = pkg_id_to_bom_ref.get(nid)
+    if not src_ref:
+        continue
+    dep_ids = node.get("dependencies") or []
+    dep_refs = sorted({pkg_id_to_bom_ref[did] for did in dep_ids if did in pkg_id_to_bom_ref})
+    dependencies.append({"ref": src_ref, "dependsOn": dep_refs})
+dependencies.sort(key=lambda d: d["ref"])
+
+# Tracked binary audit by BOTH extension and file magic bytes (PE/ELF/Mach-O/ZIP/GZIP/TAR).
+tracked_raw = subprocess.check_output(["git", "ls-files", "-z"], cwd=root)
+tracked_files = [
+    item.decode("utf-8", "strict")
+    for item in tracked_raw.split(b"\0")
+    if item
+]
+bad_binaries: list[str] = []
+for rel in sorted(tracked_files):
+    full = os.path.join(root, rel)
+    if not os.path.isfile(full) or os.path.islink(full):
+        continue
+    if rel.lower().endswith(BINARY_EXTENSIONS):
+        bad_binaries.append(f"{rel} (extension)")
+        continue
+    magic = detect_binary_magic(full)
+    if magic is not None:
+        bad_binaries.append(f"{rel} (magic:{magic})")
+
+if bad_binaries:
+    errors.append(
+        "tracked binary files are forbidden in FOSS repository: " + ", ".join(bad_binaries)
     )
-    if bad_binaries:
-        errors.append(
-            "tracked binary files are forbidden in FOSS repository: " + ", ".join(bad_binaries)
-        )
 
 if errors:
     for err in errors:
@@ -424,12 +547,19 @@ if errors:
 
 meta_component: dict = {
     "type": "application",
-    "bom-ref": f"hubneuro-desktop@{app_version}",
+    "bom-ref": meta_bom_ref,
     "name": "hubneuro-desktop",
     "version": app_version,
 }
 if app_license:
     meta_component["licenses"] = [{"expression": normalize_spdx(app_license)}]
+
+meta_props = [
+    {"name": "hubneuro:scope", "value": platform_scope},
+    {"name": "hubneuro:cargo_lock_sha256", "value": cargo_lock_sha256},
+    {"name": "hubneuro:excluded_dev_build_count", "value": str(len(excluded_lock))},
+    {"name": "hubneuro:excluded_dev_build", "value": ",".join(excluded_lock) if excluded_lock else "none"},
+]
 
 bom = {
     "bomFormat": "CycloneDX",
@@ -438,11 +568,13 @@ bom = {
     "metadata": {
         "timestamp": timestamp,
         "component": meta_component,
-        "properties": [{"name": "hubneuro:platform", "value": platform_scope}],
+        "properties": meta_props,
     },
     "components": components,
+    "dependencies": dependencies,
 }
 
+validate_cyclonedx(bom)
 rendered = json.dumps(bom, indent=2, ensure_ascii=False) + "\n"
 
 if out_path:
@@ -463,20 +595,26 @@ if do_check:
     print(
         f"SBOM_LICENSE_CHECK_OK (components={len(components)}, "
         f"workspace={workspace_count}, third_party={third_party_count}, "
-        f"unique_licenses={len(unique_licenses)}, platform={platform_scope})"
+        f"dependencies={len(dependencies)}, unique_licenses={len(unique_licenses)}, "
+        f"scope={platform_scope}, excluded_dev_build={len(excluded_lock)}, "
+        f"cargo_lock_sha256={cargo_lock_sha256[:16]})"
     )
     for note in license_file_notes:
         print(f"LICENSE_FILE_AUDITED: {note}")
     print("UNIQUE_LICENSES: " + ", ".join(sorted(unique_licenses)))
+    print("CYCLONEDX_1_5_VALIDATION_OK")
     print("NO_TRACKED_BINARIES_OK")
 PYEOF
-fi
 
 if [[ "$DO_CHECK" -eq 1 ]]; then
   DET1="$TMP_DIR/sbom-run1.json"
   DET2="$TMP_DIR/sbom-run2.json"
-  SOURCE_DATE_EPOCH=0 "$SELF_PATH" --out "$DET1"
-  SOURCE_DATE_EPOCH=0 "$SELF_PATH" --out "$DET2"
+  DET_ARGS=()
+  if [[ -n "$PLATFORM_TRIPLE" ]]; then
+    DET_ARGS+=(--platform "$PLATFORM_TRIPLE")
+  fi
+  SOURCE_DATE_EPOCH=0 "$SELF_PATH" "${DET_ARGS[@]}" --out "$DET1"
+  SOURCE_DATE_EPOCH=0 "$SELF_PATH" "${DET_ARGS[@]}" --out "$DET2"
   if ! cmp -s "$DET1" "$DET2"; then
     echo "FAIL: SBOM generation is not byte-for-byte deterministic with SOURCE_DATE_EPOCH=0" >&2
     diff -u "$DET1" "$DET2" | head -n 40 >&2 || true

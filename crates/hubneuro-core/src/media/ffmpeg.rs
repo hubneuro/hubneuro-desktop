@@ -1,15 +1,18 @@
-use std::fs;
-use std::io::Read;
+use std::fs::{self, File};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
+
+use crate::security::digest_bytes;
 use crate::tools::Cancellation;
 
 use super::assets::detect_image_mime;
-use super::types::{AspectRatio, MediaError};
+use super::types::{AspectRatio, MediaError, MediaScene};
 
 pub const DEFAULT_FPS: u32 = 30;
 pub const DEFAULT_XFADE_SECS: f64 = 0.4;
@@ -17,6 +20,56 @@ pub const MAX_FFMPEG_STDERR_BYTES: usize = 64 * 1024;
 pub const DEFAULT_RENDER_TIMEOUT_SECS: u64 = 300;
 
 static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
+static PUBLISH_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// One cumulative frame-aligned slot shared across video, silence PCM, speech, and SRT.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SceneTiming {
+    pub start_ms: u64,
+    pub duration_ms: u64,
+    pub audio_index: Option<usize>,
+}
+
+/// Computes deterministic cumulative frame-aligned scene timings for single-scale hard cuts.
+pub fn plan_timeline(scenes: &[MediaScene], fps: u32) -> Result<Vec<SceneTiming>, MediaError> {
+    if scenes.is_empty() {
+        return Err(MediaError::InvalidInput(
+            "список сцен для шкалы времени не может быть пустым".to_owned(),
+        ));
+    }
+    let clean_fps = u64::from(fps.clamp(15, 60));
+    let mut out = Vec::with_capacity(scenes.len());
+    let mut cursor_ms = 0u64;
+    let mut prev_end_frame = 0u64;
+    let mut audio_counter = 0usize;
+
+    for scene in scenes {
+        let raw_dur = scene.duration_ms.max(1_000);
+        let next_cursor_ms = cursor_ms.saturating_add(raw_dur);
+        let raw_end_frame = (u128::from(next_cursor_ms) * u128::from(clean_fps) + 500) / 1_000;
+        let end_frame = (raw_end_frame as u64).max(prev_end_frame.saturating_add(1));
+        let start_ms = ((u128::from(prev_end_frame) * 1_000 + u128::from(clean_fps / 2))
+            / u128::from(clean_fps)) as u64;
+        let end_ms = ((u128::from(end_frame) * 1_000 + u128::from(clean_fps / 2))
+            / u128::from(clean_fps)) as u64;
+        let audio_index = if scene.audio_asset_id.is_some() {
+            let idx = audio_counter;
+            audio_counter += 1;
+            Some(idx)
+        } else {
+            None
+        };
+        out.push(SceneTiming {
+            start_ms,
+            duration_ms: end_ms.saturating_sub(start_ms).max(1),
+            audio_index,
+        });
+        prev_end_frame = end_frame;
+        cursor_ms = next_cursor_ms;
+    }
+
+    Ok(out)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FfmpegInfo {
@@ -191,8 +244,8 @@ fn probe_ffmpeg(ffmpeg_abs: &Path) -> Option<FfmpegInfo> {
 }
 
 /// Builds a pure ASCII filtergraph (no host/user paths) for 9:16 or 16:9 storyboard videos.
-/// Applies scale+crop, `setsar=1`, gentle Ken Burns `zoompan` (1.00..1.08), `xfade` fade,
-/// and optional UTF-8 `subtitles=filename=subs.srt:charenc=UTF-8`.
+/// Uses single-scale frame-aligned hard cuts (`concat`) so video, silence PCM, speech, and SRT
+/// remain synchronized within ±1 frame.
 pub fn build_storyboard_filtergraph(
     aspect: AspectRatio,
     scene_durations_ms: &[u64],
@@ -206,41 +259,27 @@ pub fn build_storyboard_filtergraph(
     }
 
     let mut lines: Vec<String> = Vec::new();
-    let durations_secs: Vec<f64> = scene_durations_ms
-        .iter()
-        .map(|ms| (*ms as f64 / 1000.0).max(1.0))
-        .collect();
-    let min_dur = durations_secs
-        .iter()
-        .copied()
-        .fold(f64::INFINITY, f64::min);
-    let fade_secs = DEFAULT_XFADE_SECS.min((min_dur * 0.4).max(0.1));
-
+    let mut video_labels: Vec<String> = Vec::with_capacity(count);
     let super_w = width.saturating_mul(2);
     let super_h = height.saturating_mul(2);
-    for (idx, dur) in durations_secs.iter().enumerate() {
-        let frames = (dur * f64::from(fps)).round().max(1.0) as u64;
+    for (idx, ms) in scene_durations_ms.iter().enumerate() {
+        let dur_s = (*ms as f64 / 1000.0).max(1.0);
+        let frames = (dur_s * f64::from(fps)).round().max(1.0) as u64;
         lines.push(format!(
             "[{idx}:v]scale={super_w}:{super_h}:force_original_aspect_ratio=increase,\
 crop={super_w}:{super_h},setsar=1,\
 zoompan=z='min(zoom+0.0007,1.08)':d={frames}:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s={width}x{height}:fps={fps},\
-format=yuv420p,settb=AVTB,setpts=PTS-STARTPTS[v{idx}]"
+trim=end_frame={frames},format=yuv420p,settb=AVTB,setpts=PTS-STARTPTS[v{idx}]"
         ));
+        video_labels.push(format!("[v{idx}]"));
     }
 
-    let mut last_label = "v0".to_owned();
-    if count > 1 {
-        let mut cumulative = durations_secs[0];
-        for (idx, dur) in durations_secs.iter().enumerate().skip(1) {
-            let offset = (cumulative - fade_secs).max(0.0);
-            let next_label = format!("xf{idx}");
-            lines.push(format!(
-                "[{last_label}][v{idx}]xfade=transition=fade:duration={fade_secs:.3}:offset={offset:.3}[{next_label}]"
-            ));
-            last_label = next_label;
-            cumulative = cumulative + *dur - fade_secs;
-        }
-    }
+    let last_label = if count == 1 {
+        "v0".to_owned()
+    } else {
+        lines.push(format!("{}concat=n={count}:v=1:a=0[vcat]", video_labels.join("")));
+        "vcat".to_owned()
+    };
 
     if has_subtitles {
         lines.push(format!(
@@ -251,6 +290,44 @@ format=yuv420p,settb=AVTB,setpts=PTS-STARTPTS[v{idx}]"
     }
 
     lines.join(";\n")
+}
+
+/// Builds a PCM-48kHz audio timeline filtergraph placing speech at exact cumulative slots,
+/// padding short speech to the slot end, and generating silence PCM (`anullsrc`) for silent scenes.
+pub fn build_audio_timeline_filtergraph(
+    image_input_count: usize,
+    timings: &[SceneTiming],
+) -> Option<String> {
+    if timings.is_empty() || timings.iter().all(|t| t.audio_index.is_none()) {
+        return None;
+    }
+    let mut parts: Vec<String> = Vec::with_capacity(timings.len() + 1);
+    let mut labels: Vec<String> = Vec::with_capacity(timings.len());
+    for (slot_idx, timing) in timings.iter().enumerate() {
+        let dur_s = (timing.duration_ms as f64 / 1000.0).max(0.05);
+        let label = format!("a{slot_idx}");
+        if let Some(audio_idx) = timing.audio_index {
+            let input_idx = image_input_count + audio_idx;
+            parts.push(format!(
+                "[{input_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,apad=whole_dur={dur_s:.3},atrim=duration={dur_s:.3},asetpts=PTS-STARTPTS[{label}]"
+            ));
+        } else {
+            parts.push(format!(
+                "anullsrc=channel_layout=stereo:sample_rate=48000,atrim=duration={dur_s:.3},asetpts=PTS-STARTPTS[{label}]"
+            ));
+        }
+        labels.push(format!("[{label}]"));
+    }
+    if timings.len() == 1 {
+        parts.push("[a0]anull[aout]".to_owned());
+    } else {
+        parts.push(format!(
+            "{}concat=n={}:v=0:a=1[aout]",
+            labels.join(""),
+            timings.len()
+        ));
+    }
+    Some(parts.join(";\n"))
 }
 
 /// Builds a PCM-48kHz-based audio concatenation filtergraph so MP3 fragments are never raw-concatenated.
@@ -292,9 +369,13 @@ pub fn prepare_storyboard_staging(
     srt_content: Option<&str>,
     final_output_path: PathBuf,
 ) -> Result<RenderStagingPlan, MediaError> {
-    if scene_images.is_empty() || scene_images.len() != scene_durations_ms.len() {
+    if scene_images.is_empty()
+        || scene_images.len() != scene_durations_ms.len()
+        || scene_audios.len() != scene_images.len()
+    {
         return Err(MediaError::InvalidInput(
-            "список картинок и длительностей сцен должен совпадать и быть непустым".to_owned(),
+            "списки картинок, озвучек и длительностей сцен должны совпадать и быть непустыми"
+                .to_owned(),
         ));
     }
 
@@ -314,10 +395,25 @@ pub fn prepare_storyboard_staging(
     }
 
     let mut audio_files = Vec::new();
-    for src in scene_audios.iter().flatten() {
-        let name = format!("a{:03}.mp3", audio_files.len());
-        fs::copy(src, staging_dir.join(&name))?;
-        audio_files.push(name);
+    let mut timings = Vec::with_capacity(scene_durations_ms.len());
+    let mut cursor_ms = 0u64;
+    for (maybe_audio, dur_ms) in scene_audios.iter().zip(scene_durations_ms.iter()) {
+        let audio_index = if let Some(src) = maybe_audio {
+            let idx = audio_files.len();
+            let name = format!("a{idx:03}.mp3");
+            fs::copy(src, staging_dir.join(&name))?;
+            audio_files.push(name);
+            Some(idx)
+        } else {
+            None
+        };
+        let clean_dur = (*dur_ms).max(1_000);
+        timings.push(SceneTiming {
+            start_ms: cursor_ms,
+            duration_ms: clean_dur,
+            audio_index,
+        });
+        cursor_ms = cursor_ms.saturating_add(clean_dur);
     }
 
     let subtitles_file = match srt_content {
@@ -331,7 +427,7 @@ pub fn prepare_storyboard_staging(
 
     let mut filtergraph =
         build_storyboard_filtergraph(aspect, scene_durations_ms, subtitles_file.is_some());
-    if let Some(audio_graph) = build_audio_filtergraph(image_files.len(), audio_files.len()) {
+    if let Some(audio_graph) = build_audio_timeline_filtergraph(image_files.len(), &timings) {
         filtergraph.push_str(";\n");
         filtergraph.push_str(&audio_graph);
     }
@@ -552,8 +648,8 @@ pub async fn run_ffmpeg_with_cancel(
     Ok(())
 }
 
-/// Moves `output.part.mp4` out of `staging_dir` to `final_output_path` atomically (with copy fallback
-/// across filesystems) and removes the temporary staging directory.
+/// Moves `output.part.mp4` out of `staging_dir` to `final_output_path` atomically,
+/// using a verified sibling temp file when crossing filesystems, and removes `staging_dir`.
 pub fn finalize_render_output(plan: &RenderStagingPlan) -> Result<PathBuf, MediaError> {
     let part = plan.staging_dir.join(&plan.output_part_file);
     if !part.is_file() {
@@ -561,17 +657,56 @@ pub fn finalize_render_output(plan: &RenderStagingPlan) -> Result<PathBuf, Media
             "временный файл результата сборки отсутствует".to_owned(),
         ));
     }
-    if let Some(parent) = plan.final_output_path.parent()
+    publish_file_safely(&part, &plan.final_output_path)?;
+    let _ = fs::remove_dir_all(&plan.staging_dir);
+    Ok(plan.final_output_path.clone())
+}
+
+/// Publishes `part` to `dest` without partial replacement even across filesystems.
+pub(crate) fn publish_file_safely(part: &Path, dest: &Path) -> Result<(), MediaError> {
+    if let Some(parent) = dest.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)?;
     }
-    if fs::rename(&part, &plan.final_output_path).is_err() {
-        fs::copy(&part, &plan.final_output_path)?;
-        let _ = fs::remove_file(&part);
+    if fs::rename(part, dest).is_ok() {
+        return Ok(());
     }
-    let _ = fs::remove_dir_all(&plan.staging_dir);
-    Ok(plan.final_output_path.clone())
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("output.mp4");
+    let seq = PUBLISH_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{file_name}.publish-{}-{seq}.tmp", std::process::id()));
+
+    let src_bytes = fs::read(part)?;
+    let expected_digest = digest_bytes(&src_bytes);
+    let write_res = (|| -> Result<(), std::io::Error> {
+        let mut f = File::create(&tmp)?;
+        f.write_all(&src_bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(MediaError::Io(err.to_string()));
+    }
+    let written = fs::read(&tmp).inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })?;
+    if written.len() != src_bytes.len() || digest_bytes(&written) != expected_digest {
+        let _ = fs::remove_file(&tmp);
+        return Err(MediaError::Io(
+            "ошибка проверки целостности при публикации файла".to_owned(),
+        ));
+    }
+    if let Err(err) = fs::rename(&tmp, dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(MediaError::Io(err.to_string()));
+    }
+    let _ = fs::remove_file(part);
+    Ok(())
 }
 
 pub(crate) fn cleanup_part_files(dir: &Path) {

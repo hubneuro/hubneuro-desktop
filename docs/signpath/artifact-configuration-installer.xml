@@ -1,6 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
   <!-- Signs the per-user Inno Setup installer compiled from already-signed binaries. -->
+  <!-- VersionInfoProductName and VersionInfoProductVersion in hubneuro-desktop.iss match these attributes. -->
+  <!-- Bind explicitly to the dedicated installer signing policy/configuration during SignPath onboarding. -->
   <parameters>
     <parameter name="version" required="true"/>
   </parameters>

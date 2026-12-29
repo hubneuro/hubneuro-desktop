@@ -1,5 +1,7 @@
 //! Floating anchored popover triggers, sleek menu rows, and live quota summary helpers.
 
+use std::num::NonZeroU64;
+
 use gpui::{
     App, ElementId, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, RenderOnce,
     SharedString, StatefulInteractiveElement as _, Styled, Window, div, prelude::FluentBuilder as _,
@@ -403,6 +405,104 @@ pub fn menu_row(
         )
 }
 
+/// Provenance of a bounded window quota percentage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MeterSource {
+    Server,
+    LocalEstimate,
+}
+
+/// Truthful meter shared by the composer chip and quota popover.
+/// Never invents synthetic percentages when limits are unknown.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Meter {
+    Task {
+        used: u64,
+        limit: NonZeroU64,
+    },
+    Window {
+        pct: f32,
+        source: MeterSource,
+        as_of: i64,
+    },
+    SessionCount(u64),
+    Unknown,
+}
+
+/// Computes the single truthful [`Meter`] for the active turn, window, or session.
+pub fn compute_meter(
+    turn_tokens_used: u32,
+    turn_limit: Option<u32>,
+    quota_summary: &QuotaSummary,
+    session_tokens_used: u32,
+    as_of: i64,
+) -> Meter {
+    if let Some(limit) = turn_limit.and_then(|v| NonZeroU64::new(u64::from(v))) {
+        return Meter::Task {
+            used: u64::from(turn_tokens_used),
+            limit,
+        };
+    }
+    if let Some(pct) = quota_summary.five_hour_used_pct
+        && pct.is_finite()
+    {
+        let source = if quota_summary.has_server_quota {
+            MeterSource::Server
+        } else {
+            MeterSource::LocalEstimate
+        };
+        return Meter::Window {
+            pct: pct.max(0.0),
+            source,
+            as_of,
+        };
+    }
+    if session_tokens_used > 0 {
+        return Meter::SessionCount(u64::from(session_tokens_used));
+    }
+    Meter::Unknown
+}
+
+/// Returns a bounded `0.0..=100.0` ring value **only** for Task or Window meters.
+pub fn meter_ring_pct(meter: &Meter) -> Option<f32> {
+    match meter {
+        Meter::Task { used, limit } => {
+            let pct = (*used as f64 / limit.get() as f64) * 100.0;
+            pct.is_finite().then_some(pct.clamp(0.0, 100.0) as f32)
+        }
+        Meter::Window { pct, .. } if pct.is_finite() => Some(pct.clamp(0.0, 100.0)),
+        _ => None,
+    }
+}
+
+/// Formats the human-readable Russian label for a [`Meter`], showing overage explicitly.
+pub fn meter_label(meter: &Meter) -> String {
+    match meter {
+        Meter::Task { used, limit } => {
+            let lim = limit.get();
+            if *used > lim {
+                format!(
+                    "{} / {} (+{})",
+                    format_tokens_short(*used),
+                    format_tokens_short(lim),
+                    format_tokens_short(*used - lim)
+                )
+            } else {
+                format!("{} / {}", format_tokens_short(*used), format_tokens_short(lim))
+            }
+        }
+        Meter::Window { pct, source, .. } => {
+            let rounded = pct.max(0.0).round() as u32;
+            match source {
+                MeterSource::Server => format!("{rounded}%"),
+                MeterSource::LocalEstimate => format!("≈ {rounded}%"),
+            }
+        }
+        Meter::SessionCount(count) => format!("Сессия: {} ток.", format_tokens_short(*count)),
+        Meter::Unknown => "Нет данных о лимите".to_owned(),
+    }
+}
+
 pub fn quota_level_color(used_pct: f32) -> Hsla {
     if used_pct >= 95.0 {
         theme::danger()
@@ -433,9 +533,11 @@ pub struct QuotaSummary {
     pub five_hour_prompt_tokens: u64,
     pub five_hour_cached_tokens: u64,
     pub five_hour_cache_hit_pct: Option<u8>,
+    pub five_hour_cache_share: hubneuro_core::usage_view::CacheShare,
     pub week_prompt_tokens: u64,
     pub week_cached_tokens: u64,
     pub week_cache_hit_pct: Option<u8>,
+    pub week_cache_share: hubneuro_core::usage_view::CacheShare,
     pub top_pill_label: String,
     pub source_note: String,
     pub gateway_ok: Option<bool>,
@@ -443,14 +545,38 @@ pub struct QuotaSummary {
     pub updated_label: String,
 }
 
-/// Computes prompt-cache hit percentage (`0..=100`), or `None` when no prompt tokens exist.
-pub fn compute_cache_hit_pct(prompt_tokens: u64, cached_tokens: u64) -> Option<u8> {
-    if prompt_tokens == 0 {
-        return None;
+/// Computes integer-safe [`CacheShare`] without rounding positive `<1%` hits to `0%`
+/// or `<100%` hits up to `100%`.
+pub fn compute_cache_share(
+    prompt_tokens: u64,
+    cached_tokens: u64,
+) -> hubneuro_core::usage_view::CacheShare {
+    use hubneuro_core::usage_view::CacheShare;
+    if prompt_tokens == 0 || cached_tokens > prompt_tokens {
+        return CacheShare::Unknown;
     }
-    let clamped = cached_tokens.min(prompt_tokens) as f64;
-    let pct = ((clamped / prompt_tokens as f64) * 100.0).round().clamp(0.0, 100.0);
-    Some(pct as u8)
+    if cached_tokens == 0 {
+        return CacheShare::Zero;
+    }
+    let scaled = u128::from(cached_tokens).saturating_mul(100);
+    let denom = u128::from(prompt_tokens);
+    if scaled < denom {
+        CacheShare::BelowOne
+    } else {
+        let pct = (scaled / denom).min(100) as u8;
+        CacheShare::Percent(pct)
+    }
+}
+
+/// Computes prompt-cache hit percentage (`0..=100`), or `None` when unknown,
+/// invalid, or `<1%` (use [`compute_cache_share`] for full `<1%` fidelity).
+pub fn compute_cache_hit_pct(prompt_tokens: u64, cached_tokens: u64) -> Option<u8> {
+    match compute_cache_share(prompt_tokens, cached_tokens) {
+        hubneuro_core::usage_view::CacheShare::Zero => Some(0),
+        hubneuro_core::usage_view::CacheShare::Percent(pct) => Some(pct),
+        hubneuro_core::usage_view::CacheShare::Unknown
+        | hubneuro_core::usage_view::CacheShare::BelowOne => None,
+    }
 }
 
 /// Computes an honest live quota summary from server data (when available) + local SQLite windows.
@@ -515,7 +641,7 @@ pub fn compute_quota_summary(
         if let Some(q) = server {
             let reset = if q.five_hour_retry_after_secs > 0 {
                 format!(
-                    "Сброс через {}",
+                    "Повтор не ранее чем через {}",
                     format_reset_countdown_ru(q.five_hour_retry_after_secs as i64)
                 )
             } else {
@@ -532,7 +658,10 @@ pub fn compute_quota_summary(
             let reset = match local.oldest_five_hour_ts {
                 Some(oldest) => {
                     let left = (oldest + FIVE_HOURS_SECS).saturating_sub(now_secs);
-                    format!("Сброс через {}", format_reset_countdown_ru(left))
+                    format!(
+                        "Выход старейшего события из окна через {}",
+                        format_reset_countdown_ru(left)
+                    )
                 }
                 None => "Окно свободно".to_owned(),
             };
@@ -554,7 +683,7 @@ pub fn compute_quota_summary(
     };
 
     let (five_hour_used_pct, five_hour_headline, five_hour_detail, five_hour_rem) =
-        if five_h_limit > 0 {
+        if five_h_limit > 0 && (!is_hubneuro || has_server_quota) {
             let pct = ((five_h_used as f64 / five_h_limit as f64) * 100.0).clamp(0.0, 100.0) as f32;
             let rem = server
                 .and_then(|q| q.five_hour_remaining_micro_usd)
@@ -566,6 +695,19 @@ pub fn compute_quota_summary(
                 format_amount(five_h_limit)
             );
             (Some(pct), headline, detail, rem)
+        } else if five_h_limit > 0 && is_hubneuro {
+            // Local SQLite v9 stores USD estimates only (0 for credit rows), never credits.
+            // Never render micro_usd as credits or fabricate a percentage against credit budgets.
+            (
+                None,
+                format_tokens_short(local.five_hour_tokens),
+                format!(
+                    "Лимит тарифа: {} · локально запросов: {}",
+                    format_amount(five_h_limit),
+                    local.five_hour_requests
+                ),
+                0,
+            )
         } else {
             (
                 None,
@@ -575,53 +717,79 @@ pub fn compute_quota_summary(
             )
         };
 
-    let (week_used_pct, week_headline, week_detail) = if week_limit > 0 {
-        let pct = ((week_used as f64 / week_limit as f64) * 100.0).clamp(0.0, 100.0) as f32;
-        let rem = server
-            .and_then(|q| q.week_remaining_micro_usd)
-            .unwrap_or_else(|| week_limit.saturating_sub(week_used));
-        let headline = format!("{}%", pct.round() as u32);
-        let detail = format!(
-            "Осталось {} из {}",
-            format_amount(rem),
-            format_amount(week_limit)
-        );
-        (Some(pct), headline, detail)
-    } else {
-        (
-            None,
-            format_tokens_short(local.week_tokens),
-            format!("Запросов за неделю: {}", local.week_requests),
-        )
-    };
+    let (week_used_pct, week_headline, week_detail) =
+        if week_limit > 0 && (!is_hubneuro || has_server_quota) {
+            let pct = ((week_used as f64 / week_limit as f64) * 100.0).clamp(0.0, 100.0) as f32;
+            let rem = server
+                .and_then(|q| q.week_remaining_micro_usd)
+                .unwrap_or_else(|| week_limit.saturating_sub(week_used));
+            let headline = format!("{}%", pct.round() as u32);
+            let detail = format!(
+                "Осталось {} из {}",
+                format_amount(rem),
+                format_amount(week_limit)
+            );
+            (Some(pct), headline, detail)
+        } else if week_limit > 0 && is_hubneuro {
+            (
+                None,
+                format_tokens_short(local.week_tokens),
+                format!(
+                    "Лимит тарифа: {} · локально запросов: {}",
+                    format_amount(week_limit),
+                    local.week_requests
+                ),
+            )
+        } else {
+            (
+                None,
+                format_tokens_short(local.week_tokens),
+                format!("Запросов за неделю: {}", local.week_requests),
+            )
+        };
 
-    let top_pill_label = if five_h_limit > 0 {
+    let top_pill_label = if five_h_limit > 0 && (!is_hubneuro || has_server_quota) {
         let prefix = if has_server_quota { "" } else { "≈ " };
         format!("{prefix}{} ост.", format_amount(five_hour_rem))
     } else if local.five_hour_tokens > 0 {
         format!("{} ток.", format_tokens_short(local.five_hour_tokens))
     } else {
-        "Баланс".to_owned()
+        "Нет данных о лимите".to_owned()
     };
 
+    let ref_rate = quota
+        .site_limits
+        .as_ref()
+        .and_then(|s| s.credits_per_reference_usd)
+        .filter(|&r| r > 0);
     let source_note = if let Some(q) = server {
         let base = match q.scope.as_deref() {
             Some("key") => "Точные данные этого ключа с сервера",
             _ => "Точные данные аккаунта (бот · веб · приложение)",
         };
         if is_hubneuro {
-            format!("{base} · 100 кр. = $1")
+            match ref_rate {
+                Some(rate) => format!("{base} · {rate} кр. = $1"),
+                None => base.to_owned(),
+            }
         } else {
             base.to_owned()
         }
     } else if is_hubneuro && five_h_limit > 0 {
-        "Оценка по этому ПК · 100 кр. = $1 (бесплатный тариф)".to_owned()
+        match ref_rate {
+            Some(rate) => format!("Локальный учёт токенов · {rate} кр. = $1 (остаток кредитов — с шлюза)"),
+            None => "Локальный учёт токенов (остаток кредитов — с шлюза)".to_owned(),
+        }
     } else if is_hubneuro {
         "Локальный учёт · лимиты шлюза сейчас недоступны".to_owned()
     } else {
         "Локальный учёт для своего OpenAI-compatible API".to_owned()
     };
 
+    let five_hour_cache_share =
+        compute_cache_share(local.five_hour_prompt_tokens, local.five_hour_cached_tokens);
+    let week_cache_share =
+        compute_cache_share(local.week_prompt_tokens, local.week_cached_tokens);
     let five_hour_cache_hit_pct =
         compute_cache_hit_pct(local.five_hour_prompt_tokens, local.five_hour_cached_tokens);
     let week_cache_hit_pct =
@@ -646,9 +814,11 @@ pub fn compute_quota_summary(
         five_hour_prompt_tokens: local.five_hour_prompt_tokens,
         five_hour_cached_tokens: local.five_hour_cached_tokens,
         five_hour_cache_hit_pct,
+        five_hour_cache_share,
         week_prompt_tokens: local.week_prompt_tokens,
         week_cached_tokens: local.week_cached_tokens,
         week_cache_hit_pct,
+        week_cache_share,
         top_pill_label,
         source_note,
         gateway_ok,
@@ -867,14 +1037,8 @@ pub fn quota_popover_card(
                 ),
         )
         .when(summary.show_advanced, |card| {
-            let five_hit = summary
-                .five_hour_cache_hit_pct
-                .map(|pct| format!("{pct}%"))
-                .unwrap_or_else(|| "—".to_owned());
-            let week_hit = summary
-                .week_cache_hit_pct
-                .map(|pct| format!("{pct}%"))
-                .unwrap_or_else(|| "—".to_owned());
+            let five_hit = crate::cost_view::format_cache_share_ru(summary.five_hour_cache_share);
+            let week_hit = crate::cost_view::format_cache_share_ru(summary.week_cache_share);
             let five_detail = format!(
                 "{} / {}",
                 format_tokens_short(summary.five_hour_cached_tokens),
@@ -1004,6 +1168,8 @@ mod tests {
                 rpm_limit: 20,
                 five_hour_budget_micro_usd: 200_000_000,
                 weekly_budget_micro_usd: 1_000_000_000,
+                credits_per_reference_usd: Some(100),
+                budget_units: hubneuro_core::BudgetUnits::Credits,
                 tiers: vec![TierInfo {
                     level: 1,
                     name: "Старт".to_owned(),
@@ -1029,11 +1195,15 @@ mod tests {
         };
         let s = compute_quota_summary(&quota, local, true, 1_798_200_010, false);
         assert_eq!(s.tier_label, "Старт");
-        assert_eq!(s.five_hour_used_pct.map(|v| v.round() as u32), Some(18));
-        assert_eq!(s.top_pill_label, "≈ 164 кр. ост.");
-        assert_eq!(s.five_hour_detail, "Осталось 164 кр. из 200 кр.");
-        assert_eq!(s.week_detail, "Осталось 820 кр. из 1 000 кр.");
+        assert!(
+            s.five_hour_used_pct.is_none(),
+            "must not mix local USD usage_events with server credit budgets"
+        );
+        assert_eq!(s.top_pill_label, "12k ток.");
+        assert_eq!(s.five_hour_detail, "Лимит тарифа: 200 кр. · локально запросов: 3");
+        assert_eq!(s.week_detail, "Лимит тарифа: 1 000 кр. · локально запросов: 0");
         assert!(s.source_note.contains("100 кр. = $1"));
+        assert!(s.source_note.contains("с шлюза"));
     }
 
     #[test]
@@ -1087,7 +1257,7 @@ mod tests {
         assert_eq!(s.five_hour_detail, "Осталось 700 кр. из 800 кр.");
         assert_eq!(s.week_detail, "Осталось 2 760 кр. из 3 000 кр.");
         assert!(s.source_note.contains("бот · веб · приложение"));
-        assert!(s.source_note.contains("100 кр. = $1"));
+        assert!(!s.source_note.contains("100 кр. = $1"), "must not invent reference rate without /site/config");
         assert!(s.week_reset.contains("3д 11ч"));
     }
 
@@ -1097,7 +1267,7 @@ mod tests {
         assert_eq!(compute_cache_hit_pct(1_000, 0), Some(0));
         assert_eq!(compute_cache_hit_pct(1_000, 333), Some(33));
         assert_eq!(compute_cache_hit_pct(1_000, 1_000), Some(100));
-        assert_eq!(compute_cache_hit_pct(1_000, 1_500), Some(100));
+        assert_eq!(compute_cache_hit_pct(1_000, 1_500), None);
 
         let local = UsageWindowSummary {
             five_hour_prompt_tokens: 10_000,
@@ -1113,5 +1283,44 @@ mod tests {
         assert!(shown.show_advanced);
         assert_eq!(shown.five_hour_cache_hit_pct, Some(75));
         assert_eq!(shown.week_cache_hit_pct, Some(50));
+    }
+
+    #[test]
+    fn truthful_meter_never_invents_fake_percentage_and_shows_overage() {
+        let empty = compute_quota_summary(
+            &LiveQuotaSnapshot::default(),
+            UsageWindowSummary::default(),
+            true,
+            1_798_200_000,
+            false,
+        );
+        assert_eq!(empty.top_pill_label, "Нет данных о лимите");
+
+        let unknown = compute_meter(0, None, &empty, 0, 100);
+        assert_eq!(unknown, Meter::Unknown);
+        assert_eq!(meter_ring_pct(&unknown), None);
+        assert_eq!(meter_label(&unknown), "Нет данных о лимите");
+
+        // Session-only token count must NEVER yield a synthetic 18.0% or 0.0% ring.
+        let one_tok = compute_meter(1, None, &empty, 1, 100);
+        assert_eq!(one_tok, Meter::SessionCount(1));
+        assert_eq!(meter_ring_pct(&one_tok), None);
+        assert_eq!(meter_label(&one_tok), "Сессия: 1 ток.");
+
+        // Task overage stays explicitly visible while the ring clamps to 100%.
+        let over = compute_meter(1500, Some(1000), &empty, 1500, 100);
+        assert_eq!(meter_ring_pct(&over), Some(100.0));
+        assert_eq!(meter_label(&over), "1.5k / 1k (+500)");
+
+        // Window estimate preserves source label.
+        let mut est = empty.clone();
+        est.five_hour_used_pct = Some(42.0);
+        let m_est = compute_meter(0, None, &est, 0, 123);
+        assert_eq!(meter_ring_pct(&m_est), Some(42.0));
+        assert_eq!(meter_label(&m_est), "≈ 42%");
+        let mut srv = est;
+        srv.has_server_quota = true;
+        let m_srv = compute_meter(0, None, &srv, 0, 123);
+        assert_eq!(meter_label(&m_srv), "42%");
     }
 }

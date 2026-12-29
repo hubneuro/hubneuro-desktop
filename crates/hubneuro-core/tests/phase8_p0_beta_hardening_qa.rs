@@ -11,7 +11,7 @@ use hubneuro_core::{
     AgentContext, AgentEvent, Cancellation, CheckpointManager, DEFAULT_ACCOUNT,
     DEFAULT_API_BASE_URL, FallbackFileStore, GatewayClient, GatewayError, GatewayProxy,
     GatewayProxyConfig, KeyringWithFallback, LiveQuotaSnapshot, SCHEMA_VERSION, SecretError, SecretStorageKind,
-    SecretStore, SecretString, SessionGrants, Storage, TaskRoute, TokenBudget, ToolKind,
+    SecretStore, SecretString, SessionGrants, Storage, TaskRoute, TokenBudget, Tokens, ToolKind,
     TurnOptions, UsageLedger, UserMode, WorkspaceJail, api_key_account_for_endpoint,
     canonical_endpoint_origin, detect_route, get_api_key_for_endpoint,
     run_agent_turn_with_options, set_api_key_for_endpoint,
@@ -852,7 +852,7 @@ async fn budget_clamps_max_tokens_and_enforces_limit_when_provider_omits_usage()
     let listener_b = TcpListener::bind("127.0.0.1:0").await.expect("bind mock b");
     let addr_b = listener_b.local_addr().expect("addr b");
     let task_b = tokio::spawn(async move {
-        // Step 1: report 18,500 tokens used so remaining = 1,500 (< 2,048 plan cap).
+        // Step 1: report 18,000 tokens used so remaining = 2,000 (< 2,048 plan cap).
         let (mut s1, _) = listener_b.accept().await.expect("accept b1");
         let (_head1, body1) = read_http_request(&mut s1).await;
         recorded_b_bg
@@ -870,8 +870,8 @@ async fn budget_clamps_max_tokens_and_enforces_limit_when_provider_omits_usage()
             "",
             Some(serde_json::json!({
                 "prompt_tokens": 1000,
-                "completion_tokens": 17500,
-                "total_tokens": 18500
+                "completion_tokens": 17000,
+                "total_tokens": 18000
             })),
         );
         s1.write_all(&http_sse_response(&sse1)).await.expect("write b1");
@@ -964,15 +964,15 @@ async fn budget_clamps_max_tokens_and_enforces_limit_when_provider_omits_usage()
         }
         ((chars / 3) as u64).max(16)
     };
-    let expected_step2_max = 1_500u64.saturating_sub(step2_prompt_est).min(2_048);
+    let expected_step2_max = 2_000u64.saturating_sub(step2_prompt_est).min(2_048);
     assert_eq!(step1_max, 2_048);
     assert_eq!(
         step2_max, expected_step2_max,
         "step 2 max_tokens must clamp strictly to remaining - prompt_est ({expected_step2_max})"
     );
     assert!(
-        step2_prompt_est + step2_max <= 1_500,
-        "prompt_est ({step2_prompt_est}) + max_tokens ({step2_max}) must stay within remaining (1,500)"
+        step2_prompt_est + step2_max <= 2_000,
+        "prompt_est ({step2_prompt_est}) + max_tokens ({step2_max}) must stay within remaining (2,000)"
     );
     assert!(
         step2_max < step1_max,
@@ -1019,7 +1019,7 @@ async fn gateway_proxy_accounts_real_and_estimated_tokens_and_skips_models_deduc
         }
     });
 
-    let ledger = UsageLedger::new(500);
+    let ledger = UsageLedger::new(Tokens(500));
     let handle = GatewayProxy::start(
         GatewayProxyConfig {
             upstream_base_url: format!("http://{upstream_addr}/v1"),
@@ -1047,7 +1047,11 @@ async fn gateway_proxy_accounts_real_and_estimated_tokens_and_skips_models_deduc
         extract_status_line(&models_resp).starts_with("HTTP/1.1 200"),
         "{models_resp}"
     );
-    assert_eq!(ledger.snapshot().spent, 0, "/v1/models must not spend tokens");
+    assert_eq!(
+        ledger.snapshot().spent,
+        Tokens(0),
+        "/v1/models must not spend tokens"
+    );
 
     let chat_body = r#"{"model":"demo","messages":[{"role":"user","content":"hi"}],"max_tokens":100}"#;
     let chat_resp = send_proxy_request(
@@ -1064,13 +1068,12 @@ async fn gateway_proxy_accounts_real_and_estimated_tokens_and_skips_models_deduc
     );
     let snap = ledger.snapshot();
     assert_eq!(
-        snap.spent + snap.overage,
-        200,
-        "proxy must deduct real usage.total_tokens (200), not 1"
+        snap.spent,
+        Tokens(200),
+        "proxy must deduct full real usage.total_tokens (200) into spent"
     );
-    assert_eq!(snap.spent, 119);
-    assert_eq!(snap.overage, 81);
-    assert_eq!(snap.remaining(), 300);
+    assert_eq!(snap.overage, Tokens(81));
+    assert_eq!(snap.remaining(), Tokens(300));
 
     // Remaining budget is 300. Build a prompt exceeding 300 estimated tokens (> 1,200 bytes).
     let oversized_text = "b".repeat(1_400);
@@ -1116,7 +1119,7 @@ async fn gateway_proxy_accounts_real_and_estimated_tokens_and_skips_models_deduc
         s.flush().await.expect("flush no-usage sse");
     });
 
-    let ledger2 = UsageLedger::new(500);
+    let ledger2 = UsageLedger::new(Tokens(500));
     let handle2 = GatewayProxy::start(
         GatewayProxyConfig {
             upstream_base_url: format!("http://{upstream2_addr}/v1"),
@@ -1155,11 +1158,11 @@ async fn gateway_proxy_accounts_real_and_estimated_tokens_and_skips_models_deduc
     );
     let snap2 = ledger2.snapshot();
     assert_eq!(
-        snap2.spent + snap2.overage,
-        expected_total_est,
-        "missing usage must commit estimated prompt + response bytes tokens"
+        snap2.spent,
+        Tokens(expected_total_est),
+        "missing usage must commit full estimated prompt + response bytes tokens"
     );
-    assert!(snap2.spent + snap2.overage > 1);
+    assert!(snap2.spent > Tokens(1));
 
     handle2.stop().await;
     upstream2_task.await.expect("upstream task 2");

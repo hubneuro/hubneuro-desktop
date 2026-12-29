@@ -12,7 +12,16 @@ use crate::media::{MediaProfileStore, canonical_origin, detect_ffmpeg};
 use crate::secrets::{DEFAULT_ACCOUNT, KeyringWithFallback, SecretStore};
 use crate::security::redact_secrets;
 use crate::setup_plan::SetupAction;
-use crate::storage::{SCHEMA_VERSION, Storage};
+use crate::storage::{SCHEMA_VERSION, Storage, StorageError};
+
+pub mod access;
+pub mod network;
+
+pub use access::{AccessError, AccessEvidence, AccessProbe, SafeAccessProbe, check_workspace_access};
+pub use network::{
+    MAX_PROBE_BODY_BYTES, MAX_PROBE_TIMEOUT, ProbeConsent, ProbePlan, classify_probe_response,
+    diagnose_route,
+};
 
 pub const DOCTOR_SCHEMA_VERSION: u32 = 1;
 
@@ -57,6 +66,16 @@ pub struct DoctorCheck {
 }
 
 impl DoctorCheck {
+    pub(crate) fn new_public(
+        id: impl Into<String>,
+        status: CheckStatus,
+        code: impl Into<String>,
+        message_ru: impl Into<String>,
+        remediation: Option<SetupAction>,
+    ) -> Self {
+        Self::new(id, status, code, message_ru, remediation)
+    }
+
     fn new(
         id: impl Into<String>,
         status: CheckStatus,
@@ -135,12 +154,12 @@ pub fn run_doctor(input: DoctorInput<'_>) -> DoctorReport {
                 loaded_config = cfg;
                 Some(&loaded_config)
             }
-            Err(err) => {
+            Err(_) => {
                 checks.push(DoctorCheck::new(
                     "api_config",
                     CheckStatus::Fail,
                     "config_load_failed",
-                    format!("Не удалось прочитать настройки: {err}"),
+                    "Не удалось прочитать настройки. Проверьте файл конфигурации.",
                     Some(SetupAction::RestoreConfig),
                 ));
                 None
@@ -229,7 +248,7 @@ fn check_api_config(cfg: &AppConfig) -> DoctorCheck {
             "api_config",
             CheckStatus::Pass,
             "api_config_ok",
-            format!("Конфигурация API корректна ({trimmed}), ключ задан."),
+            "Конфигурация API корректна, ключ задан.",
             None,
         )
     } else {
@@ -237,7 +256,7 @@ fn check_api_config(cfg: &AppConfig) -> DoctorCheck {
             "api_config",
             CheckStatus::Warn,
             "api_key_missing_in_config",
-            format!("Адрес API задан ({trimmed}), ключ в config.json отсутствует (проверяется системное хранилище)."),
+            "Адрес API задан, ключ в config.json отсутствует (проверяется системное хранилище).",
             None,
         )
     }
@@ -306,21 +325,35 @@ fn check_sqlite(db_path: Option<&Path>) -> (DoctorCheck, Option<Storage>) {
                 "sqlite",
                 CheckStatus::Skipped,
                 "db_missing",
-                format!("База истории ещё не создана ({}).", path.display()),
+                "База истории ещё не создана.",
                 None,
             ),
             None,
         );
     }
-    let storage = match Storage::open(path) {
+    let storage = match Storage::open_read_only(path) {
         Ok(s) => s,
-        Err(err) => {
+        Err(StorageError::UnsupportedSchemaVersion { found, supported }) => {
+            return (
+                DoctorCheck::new(
+                    "sqlite",
+                    CheckStatus::Fail,
+                    "db_schema_mismatch",
+                    format!(
+                        "Версия схемы SQLite {found} не совпадает с ожидаемой {supported}."
+                    ),
+                    None,
+                ),
+                None,
+            );
+        }
+        Err(_) => {
             return (
                 DoctorCheck::new(
                     "sqlite",
                     CheckStatus::Fail,
                     "db_open_failed",
-                    format!("Не удалось открыть базу SQLite: {err}"),
+                    "Не удалось открыть базу SQLite в режиме только чтения.",
                     None,
                 ),
                 None,

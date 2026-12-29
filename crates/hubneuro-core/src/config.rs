@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fmt;
 use std::fs;
 use std::io::Write;
@@ -71,6 +72,8 @@ pub struct AppConfig {
     pub advanced_mode: bool,
     #[serde(default = "default_auto_memory_enabled")]
     pub auto_memory_enabled: bool,
+    #[serde(default)]
+    pub disabled_skill_ids: BTreeSet<String>,
 }
 
 fn default_api_base_url() -> String {
@@ -98,6 +101,7 @@ impl Default for AppConfig {
             api_key: SecretString::default(),
             advanced_mode: false,
             auto_memory_enabled: default_auto_memory_enabled(),
+            disabled_skill_ids: BTreeSet::new(),
         }
     }
 }

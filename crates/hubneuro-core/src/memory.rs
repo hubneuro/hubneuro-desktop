@@ -132,18 +132,19 @@ pub enum MemoryError {
 /// Normalizes a workspace path into a stable per-folder isolation key.
 pub fn normalize_folder_id(path: &Path) -> String {
     let canonical = dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let mut normalized = canonical.to_string_lossy().replace('\\', "/");
-    if normalized.len() > 1 {
-        let trimmed = normalized.trim_end_matches('/');
-        if !trimmed.is_empty() && !(trimmed.len() == 2 && trimmed.ends_with(':')) {
-            normalized = trimmed.to_owned();
-        }
+    #[cfg(not(windows))]
+    let mut raw = canonical.as_os_str().as_encoded_bytes().to_vec();
+    #[cfg(windows)]
+    let mut raw = canonical.to_string_lossy().to_lowercase().into_bytes();
+    #[cfg(not(windows))]
+    while raw.len() > 1 && raw.last() == Some(&b'/') {
+        raw.pop();
     }
     #[cfg(windows)]
-    {
-        normalized = normalized.to_lowercase();
+    while raw.len() > 1 && matches!(raw.last(), Some(b'/' | b'\\')) {
+        raw.pop();
     }
-    normalized
+    format!("folder-v1:{}", sha256_hex(&raw))
 }
 
 /// Conservative token estimate (`ceil(chars / 3)`) safe for Cyrillic and Latin.
@@ -767,6 +768,34 @@ mod tests {
     impl Drop for TempDir {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn folder_key_keeps_trailing_backslash_distinct_from_plain_name() {
+        let root = TempDir::new("folder-key");
+        let plain = root.0.join("dir");
+        let with_backslash = root.0.join("dir\\");
+        fs::create_dir_all(&plain).unwrap();
+        fs::create_dir_all(&with_backslash).unwrap();
+        assert_ne!(
+            normalize_folder_id(&plain),
+            normalize_folder_id(&with_backslash)
+        );
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            use std::os::unix::ffi::OsStringExt as _;
+            // macOS APFS rejects invalid UTF-8 filenames with EILSEQ.
+            let non_utf8_a = root.0.join(std::ffi::OsString::from_vec(vec![0xff, b'a']));
+            let non_utf8_b = root.0.join(std::ffi::OsString::from_vec(vec![0xfe, b'a']));
+            fs::create_dir_all(&non_utf8_a).unwrap();
+            fs::create_dir_all(&non_utf8_b).unwrap();
+            assert_ne!(
+                normalize_folder_id(&non_utf8_a),
+                normalize_folder_id(&non_utf8_b)
+            );
         }
     }
 

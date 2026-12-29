@@ -10,9 +10,15 @@ use gpui_component::{
     h_flex, v_flex,
 };
 use gpui_kit_assets::IconName;
+use hubneuro_core::tools::SYSTEM_IMPACT_WARNING_RU;
 use hubneuro_core::{DiffPayload, redact_secrets};
 
 use crate::theme;
+
+/// Returns `true` when an approval preview carries the system-impact warning banner.
+pub fn is_system_impact_preview(preview: &str) -> bool {
+    preview.contains(SYSTEM_IMPACT_WARNING_RU)
+}
 
 /// Maximum rendered diff lines per preview card before truncating.
 pub const MAX_PREVIEW_LINES: usize = 240;
@@ -289,6 +295,10 @@ pub fn render_patch_preview_card(
     heading: &'static str,
     parsed: &ParsedDiff,
     is_shell: bool,
+    allow_session: bool,
+    allow_system_once: bool,
+    note: Option<&'static str>,
+    warning_banner: Option<&'static str>,
     expanded: bool,
     mono_font: SharedString,
     on_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -301,11 +311,20 @@ pub fn render_patch_preview_card(
             .fallback_text
             .as_deref()
             .is_some_and(|t| !t.trim().is_empty());
+    let has_warning = warning_banner.is_some();
+    let effective_allow_session = allow_session && !has_warning;
 
-    let primary_label = if is_shell {
+    let primary_label = if has_warning {
+        "Разрешить один раз"
+    } else if is_shell {
         "Разрешить"
     } else {
         "Применить изменения"
+    };
+    let deny_label = if has_warning {
+        "Отказаться (Esc)"
+    } else {
+        "Отказаться"
     };
 
     v_flex()
@@ -315,7 +334,11 @@ pub fn render_patch_preview_card(
         .rounded(px(12.))
         .bg(theme::bg_surface())
         .border_1()
-        .border_color(theme::accent_border())
+        .border_color(if has_warning {
+            theme::warning()
+        } else {
+            theme::accent_border()
+        })
         .child(
             h_flex()
                 .w_full()
@@ -420,34 +443,110 @@ pub fn render_patch_preview_card(
                     )
                 }),
         )
+        .when_some(warning_banner, |this, text| {
+            this.child(
+                h_flex()
+                    .w_full()
+                    .px(px(10.))
+                    .py(px(8.))
+                    .rounded(px(8.))
+                    .bg(theme::bg_elevated())
+                    .border_1()
+                    .border_color(theme::warning())
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        Icon::new(IconName::Shield)
+                            .size(px(14.))
+                            .text_color(theme::warning()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(theme::warning())
+                            .child(text),
+                    ),
+            )
+        })
+        .when_some(note, |this, text| {
+            this.child(
+                div()
+                    .w_full()
+                    .text_xs()
+                    .text_color(theme::text_muted())
+                    .child(text),
+            )
+        })
         .when(has_body && (expanded || parsed.is_fallback), |this| {
             this.child(render_diff_body(call_id, parsed, mono_font))
         })
-        .child(
-            h_flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(8.))
-                .child(
+        .child({
+            let row = h_flex().flex_wrap().items_center().gap(px(8.));
+            if has_warning {
+                v_flex()
+                    .w_full()
+                    .gap(px(6.))
+                    .when(!allow_system_once, |col| {
+                        col.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::text_muted())
+                                .child("Разовый запуск системных и непроверенных команд отключён в этой версии."),
+                        )
+                    })
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                Button::new(SharedString::from(format!("deny-{call_id}")))
+                                    .primary()
+                                    .label(deny_label)
+                                    .disabled(false)
+                                    .on_click(on_deny),
+                            )
+                            .when(allow_system_once, |actions| {
+                                actions.child(
+                                    Button::new(SharedString::from(format!(
+                                        "approve-once-{call_id}"
+                                    )))
+                                    .outline()
+                                    .label(primary_label)
+                                    .disabled(false)
+                                    .on_click(on_approve_once),
+                                )
+                            }),
+                    )
+                    .into_any_element()
+            } else {
+                row.child(
                     Button::new(SharedString::from(format!("approve-once-{call_id}")))
                         .primary()
                         .label(primary_label)
                         .on_click(on_approve_once),
                 )
-                .child(
-                    Button::new(SharedString::from(format!("approve-session-{call_id}")))
-                        .outline()
-                        .label("Разрешить на сессию")
-                        .on_click(on_approve_session),
-                )
+                .when(effective_allow_session, |row| {
+                    row.child(
+                        Button::new(SharedString::from(format!("approve-session-{call_id}")))
+                            .outline()
+                            .label("Разрешить на сессию")
+                            .on_click(on_approve_session),
+                    )
+                })
                 .child(
                     Button::new(SharedString::from(format!("deny-{call_id}")))
                         .outline()
-                        .label("Отказаться")
+                        .label(deny_label)
                         .disabled(false)
                         .on_click(on_deny),
-                ),
-        )
+                )
+                .into_any_element()
+            }
+        })
 }
 
 fn diff_badge(
@@ -695,5 +794,14 @@ mod tests {
 
         let fallback = parse_patch_preview(None, &format!("$ echo {fake_key}"), "run_command");
         assert!(!fallback.fallback_text.unwrap_or_default().contains(&fake_key));
+    }
+
+    #[test]
+    fn detects_system_impact_banner_without_claiming_os_undo() {
+        let preview = format!("{SYSTEM_IMPACT_WARNING_RU}\n$ setx MY_VAR 1");
+        assert!(is_system_impact_preview(&preview));
+        assert!(!is_system_impact_preview("$ echo hello"));
+        assert!(SYSTEM_IMPACT_WARNING_RU.contains("откат ОС не гарантируется"));
+        assert!(SYSTEM_IMPACT_WARNING_RU.contains("один запуск"));
     }
 }

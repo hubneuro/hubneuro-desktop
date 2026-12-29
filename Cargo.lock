@@ -574,7 +574,7 @@ dependencies = [
  "anyhow",
  "arrayvec",
  "log",
- "nom 8.0.0",
+ "nom",
  "num-rational",
  "v_frame",
 ]
@@ -1585,17 +1585,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8be9f3dfaaffdae2972880079a491a1a8bb7cbed0b8dd7a347f668b4150a3b93"
 dependencies = [
  "event-listener",
- "pin-project-lite",
-]
-
-[[package]]
-name = "eventsource-stream"
-version = "0.2.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "74fef4569247a5f429d9156b9d0a2599914385dd189c539334c625d8099d90ab"
-dependencies = [
- "futures-core",
- "nom 7.1.3",
  "pin-project-lite",
 ]
 
@@ -2935,7 +2924,7 @@ checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
 
 [[package]]
 name = "hubneuro-app"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "dirs",
  "gpui",
@@ -2952,7 +2941,7 @@ dependencies = [
 
 [[package]]
 name = "hubneuro-cli"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "clap",
  "hubneuro-core",
@@ -2962,12 +2951,12 @@ dependencies = [
 
 [[package]]
 name = "hubneuro-core"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "base64 0.22.1",
+ "bytes",
  "dirs",
  "dunce",
- "eventsource-stream",
  "futures-util",
  "getrandom 0.2.17",
  "grep-regex",
@@ -2977,12 +2966,15 @@ dependencies = [
  "ignore",
  "keyring",
  "reqwest",
+ "ring",
  "rusqlite",
+ "semver",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "similar",
  "subtle",
+ "sysinfo",
  "thiserror 2.0.24",
  "tokio",
  "tracing",
@@ -2991,10 +2983,12 @@ dependencies = [
 
 [[package]]
 name = "hubneuro-skills"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "include_dir",
+ "rustix",
  "serde",
+ "sha2 0.10.9",
  "thiserror 2.0.24",
 ]
 
@@ -3966,12 +3960,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "minimal-lexical"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
-
-[[package]]
 name = "miniz_oxide"
 version = "0.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4121,16 +4109,6 @@ name = "nohash-hasher"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2bf50223579dc7cdcfb3bfcacf7069ff68243f8c363f62ffa99cf000a6b9c451"
-
-[[package]]
-name = "nom"
-version = "7.1.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d273983c5a657a70a3e8f2a01329822f3b8c8172b73826411a55751e404a0a4a"
-dependencies = [
- "memchr",
- "minimal-lexical",
-]
 
 [[package]]
 name = "nom"

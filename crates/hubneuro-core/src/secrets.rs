@@ -72,6 +72,78 @@ impl SecretError {
     }
 }
 
+/// Explicit UI challenge binding plaintext secret fallback confirmation to one
+/// endpoint origin, edit epoch, and consent request sequence.
+/// Never stores a copy of the API key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FallbackChallenge {
+    pub origin: String,
+    pub edit_epoch: u64,
+    pub request: u64,
+    pub checked: bool,
+}
+
+/// Proof that a current, checked [`FallbackChallenge`] was confirmed by the user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FallbackGrant {
+    origin: String,
+    edit_epoch: u64,
+    request: u64,
+}
+
+impl FallbackGrant {
+    pub fn origin(&self) -> &str {
+        &self.origin
+    }
+
+    pub fn edit_epoch(&self) -> u64 {
+        self.edit_epoch
+    }
+
+    pub fn request(&self) -> u64 {
+        self.request
+    }
+}
+
+/// Failure reasons returned by [`confirm_fallback`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ConsentError {
+    #[error("подтвердите чекбокс согласия на сохранение ключа в файл")]
+    NotChecked,
+    #[error("адрес сервера изменился — подтвердите согласие заново")]
+    OriginMismatch,
+    #[error("ключ или адрес был изменён — подтвердите согласие заново")]
+    StaleEpoch,
+    #[error("запрос согласия устарел — подтвердите заново")]
+    StaleRequest,
+}
+
+/// Validates that `pending` is checked and matches the current `(origin, epoch, request)`.
+pub fn confirm_fallback(
+    pending: &FallbackChallenge,
+    origin: &str,
+    epoch: u64,
+    request: u64,
+) -> Result<FallbackGrant, ConsentError> {
+    if !pending.checked {
+        return Err(ConsentError::NotChecked);
+    }
+    if pending.origin != origin {
+        return Err(ConsentError::OriginMismatch);
+    }
+    if pending.edit_epoch != epoch {
+        return Err(ConsentError::StaleEpoch);
+    }
+    if pending.request != request {
+        return Err(ConsentError::StaleRequest);
+    }
+    Ok(FallbackGrant {
+        origin: pending.origin.clone(),
+        edit_epoch: pending.edit_epoch,
+        request: pending.request,
+    })
+}
+
 /// Normalizes an API endpoint URL to its canonical `scheme://host:port` origin.
 ///
 /// Allows `https://` for any host and `http://` strictly for loopback hosts
@@ -128,6 +200,33 @@ pub fn api_key_account_for_endpoint(base_url: &str) -> Result<String, SecretErro
     Ok(format!("api_key:{prefix}"))
 }
 
+/// Error returned when an API key cannot safely be sent in an HTTP Bearer header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum CredentialError {
+    #[error("ключ доступа пустой")]
+    Empty,
+    #[error("ключ доступа содержит управляющие символы или перевод строки")]
+    ControlChar,
+    #[error("ключ доступа содержит пробелы внутри значения")]
+    InternalWhitespace,
+}
+
+/// Validates and trims outer horizontal whitespace from an API key.
+/// Rejects empty values, control characters (including CR/LF), and internal whitespace.
+pub fn normalize_api_key(raw: &str) -> Result<&str, CredentialError> {
+    if raw.chars().any(char::is_control) {
+        return Err(CredentialError::ControlChar);
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CredentialError::Empty);
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err(CredentialError::InternalWhitespace);
+    }
+    Ok(trimmed)
+}
+
 /// Reads the API key scoped to `base_url`.
 ///
 /// Falls back to legacy [`DEFAULT_ACCOUNT`] strictly when `base_url` is the
@@ -137,13 +236,21 @@ pub fn get_api_key_for_endpoint(
     base_url: &str,
 ) -> Result<Option<SecretString>, SecretError> {
     let account = api_key_account_for_endpoint(base_url)?;
-    if let Some(secret) = store.get(&account)? {
-        return Ok(Some(secret));
+    let raw = if let Some(secret) = store.get(&account)? {
+        Some(secret)
+    } else if crate::quota::is_hubneuro_default_endpoint(base_url) {
+        store.get(DEFAULT_ACCOUNT)?
+    } else {
+        None
+    };
+    match raw {
+        Some(secret) if !secret.is_empty() => {
+            let normalized = normalize_api_key(secret.expose_secret())
+                .map_err(|err| SecretError::Backend(err.to_string()))?;
+            Ok(Some(SecretString::new(normalized)))
+        }
+        other => Ok(other),
     }
-    if crate::quota::is_hubneuro_default_endpoint(base_url) {
-        return store.get(DEFAULT_ACCOUNT);
-    }
-    Ok(None)
 }
 
 /// Stores an API key bound to the canonical origin of `base_url` and returns the account name.
@@ -152,8 +259,10 @@ pub fn set_api_key_for_endpoint(
     base_url: &str,
     secret: &SecretString,
 ) -> Result<String, SecretError> {
+    let normalized = normalize_api_key(secret.expose_secret())
+        .map_err(|err| SecretError::Backend(err.to_string()))?;
     let account = api_key_account_for_endpoint(base_url)?;
-    store.set(&account, secret)?;
+    store.set(&account, &SecretString::new(normalized))?;
     Ok(account)
 }
 
@@ -439,7 +548,9 @@ impl KeyringWithFallback {
         match self.primary.set(account, secret) {
             Ok(()) => {
                 // Drop any stale fallback copy once the keyring accepted the secret.
-                let _ = self.fallback.delete(account);
+                if let Err(err) = self.fallback.delete(account) {
+                    tracing::warn!(%err, "failed to remove stale plaintext secret copy after OS keychain save");
+                }
                 Ok(SecretStorageKind::OsKeychain)
             }
             Err(err) if err.is_unavailable() => {
@@ -465,8 +576,14 @@ impl KeyringWithFallback {
         secret: &SecretString,
         allow_plaintext_fallback: bool,
     ) -> Result<SecretStorageKind, SecretError> {
+        let normalized = normalize_api_key(secret.expose_secret())
+            .map_err(|err| SecretError::Backend(err.to_string()))?;
         let account = api_key_account_for_endpoint(base_url)?;
-        self.set_with_consent(&account, secret, allow_plaintext_fallback)
+        self.set_with_consent(
+            &account,
+            &SecretString::new(normalized),
+            allow_plaintext_fallback,
+        )
     }
 }
 
@@ -483,17 +600,8 @@ impl SecretStore for KeyringWithFallback {
     }
 
     fn set(&self, account: &str, secret: &SecretString) -> Result<(), SecretError> {
-        match self.primary.set(account, secret) {
-            Ok(()) => {
-                // Drop any stale fallback copy once the keyring accepted the secret.
-                let _ = self.fallback.delete(account);
-                Ok(())
-            }
-            Err(err) if err.is_unavailable() => {
-                self.fallback.set(account, secret).map_err(SecretError::sanitize)
-            }
-            Err(err) => Err(err.sanitize()),
-        }
+        // Fail closed: plaintext fallback requires explicit consent via set_with_consent.
+        self.set_with_consent(account, secret, false).map(|_| ())
     }
 
     fn delete(&self, account: &str) -> Result<(), SecretError> {
@@ -647,7 +755,7 @@ mod tests {
     }
 
     #[test]
-    fn unavailable_primary_falls_back_to_private_file() {
+    fn unavailable_primary_fails_closed_until_explicit_consent() {
         let temp = TempDir::new("fallback");
         let file_path = temp.path.join("secrets.json");
         let store = KeyringWithFallback::new(
@@ -658,7 +766,16 @@ mod tests {
         let secret = SecretString::new(raw.clone());
 
         assert_eq!(store.get(DEFAULT_ACCOUNT).unwrap(), None);
-        store.set(DEFAULT_ACCOUNT, &secret).unwrap();
+        let err = store
+            .set(DEFAULT_ACCOUNT, &secret)
+            .expect_err("silent plaintext fallback must be refused");
+        assert!(matches!(err, SecretError::FallbackConsentRequired(_)));
+        assert!(!file_path.exists());
+
+        let kind = store
+            .set_with_consent(DEFAULT_ACCOUNT, &secret, true)
+            .unwrap();
+        assert_eq!(kind, SecretStorageKind::PlaintextFallback);
         assert_eq!(store.get(DEFAULT_ACCOUNT).unwrap(), Some(secret.clone()));
 
         let debug = format!("{store:?}");
@@ -808,5 +925,18 @@ mod tests {
             )
             .expect("keyring succeeds without fallback consent");
         assert_eq!(kind_primary, SecretStorageKind::OsKeychain);
+    }
+
+    #[test]
+    fn normalize_api_key_trims_edges_and_rejects_control_or_internal_whitespace() {
+        assert_eq!(normalize_api_key("  test-token  ").unwrap(), "test-token");
+        assert!(normalize_api_key("\ttest-token\t").is_err());
+        assert!(normalize_api_key("").is_err());
+        assert!(normalize_api_key("   ").is_err());
+        assert!(normalize_api_key("tok\nen").is_err());
+        assert!(normalize_api_key("tok\ren").is_err());
+        assert!(normalize_api_key("tok\r\nen").is_err());
+        assert!(normalize_api_key("tok en").is_err());
+        assert!(normalize_api_key("tok\u{0000}en").is_err());
     }
 }

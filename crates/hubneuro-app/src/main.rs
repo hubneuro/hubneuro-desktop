@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod advanced_view;
+mod cost_view;
 mod diagnostics;
 mod diff_view;
 mod helpers;
@@ -11,6 +12,7 @@ mod memory_view;
 mod popovers;
 mod projects;
 mod receipts;
+mod studio_state;
 mod suggestions;
 mod theme;
 
@@ -30,42 +32,89 @@ use gpui_component::{
     ActiveTheme as _, Disableable as _, Icon, Root, StyledExt as _, button::Button,
     button::ButtonVariants as _, checkbox::Checkbox, h_flex, input::Input, input::InputEvent,
     input::InputState, link::Link, popover::Popover, progress::Progress, progress::ProgressCircle,
-    switch::Switch, v_flex,
+    switch::Switch, tooltip::Tooltip, v_flex,
 };
 use gpui_kit_assets::{Assets, IconName, icon_assets};
 use hubneuro_core::media::{
-    FfmpegInfo, MAX_STORYBOARD_SCENES, MediaAsset, MediaClientConfig, MediaKind, MediaProject,
-    MediaProjectBundle, MediaQuotaSnapshot, MediaQuotaTracker, NewMediaScene,
-    build_ffmpeg_render_args, create_storyboard_project, cues_from_scenes, default_media_root,
-    detect_ffmpeg, export_storyboard_bundle, finalize_render_output, generate_image,
-    generate_speech_chunks_resumable, get_asset, get_project_with_scenes, invalidate_scene_audio,
-    invalidate_scene_image, list_projects, list_recent_assets, prepare_edit_command,
-    prepare_storyboard_staging, render_srt, resolve_asset_path, run_edit_command,
-    run_ffmpeg_with_cancel, set_scene_audio, set_scene_image, update_scene,
+    Attachment, EndpointSnapshot, FfmpegInfo, MAX_STORYBOARD_SCENES,
+    MEDIA_PROFILE_UNAVAILABLE_RU, MediaAsset, MediaClientConfig, MediaEndpointProfile, MediaKind,
+    MediaProject, MediaProjectBundle, MediaQuotaSnapshot, MediaQuotaTracker, NewMediaScene,
+    Recipient, ScenePatch, SceneRev, Slot, bind_asset_cas, build_ffmpeg_render_args,
+    create_storyboard_project, cues_from_scenes_with_timeline, default_media_root, detect_ffmpeg,
+    ensure_scene_narration_single_chunk, export_storyboard_bundle_checked, finalize_render_output,
+    generate_image_for_endpoint, generate_scene_speech_for_endpoint,
+    generate_speech_chunks_resumable_for_endpoint, get_project_with_scenes,
+    invalidate_scene_audio, invalidate_scene_image, list_projects, list_recent_assets,
+    plan_timeline, prepare_edit_command, prepare_storyboard_staging, render_srt,
+    resolve_endpoint, resolve_endpoint_with_key, run_edit_command, run_ffmpeg_with_cancel,
+    save_scene_cas, validate_bundle,
+};
+use hubneuro_core::diagnostics::{
+    ArchKind, DiagEvent, GraphicsBackend, OsKind, UpdateCheckDiagFields, WindowFields,
+};
+use hubneuro_core::update_check::{
+    UpdateAvailable, UpdateChannel, UpdateCheckCache, UpdateCheckResult, current_app_semver,
+    fetch_desktop_update_check,
 };
 use hubneuro_core::{
-    AcpHostContext, AgentContext, AgentEvent, AppConfig, ApprovalChoice, ApprovalRequest,
-    Cancellation, ChatEvent, ChatMessage, ChatRequest, Checkpoint, CheckpointError,
-    CheckpointManager, CliRuntimeAdapter, CompletionStatus, ConsentStore, DEFAULT_API_BASE_URL,
-    DoctorInput, DoctorReport, ExternalRuntimeError, FileReceipt, GatewayClient, GatewayError,
-    GatewayMode, GatewayProxy, GatewayProxyConfig, KeyringWithFallback, LiveQuotaSnapshot,
-    MediaProfileStore, MemoryError, MemoryKind, MemoryOrigin, PerFolderWriteLock, PlanEntry,
-    ProcessEnvConfig, Profile, ProfileMode, ProjectMemoryEntry, QuotaHeaders, QuotaZone,
+    AcpEngine, AcpHostContext, AgentContext, AgentEvent, AppConfig, ApprovalChoice,
+    ApprovalRequest, AttemptTree, BUDGET_UNAVAILABLE_MESSAGE_RU, Cancellation, ChatEvent,
+    ChatMessage, Checkpoint, CheckpointError, CheckpointManager, CliRuntimeAdapter,
+    CompletionStatus, ConsentStore, ContextInventorySummary, DEFAULT_API_BASE_URL, DoctorInput,
+    DoctorReport, EngineEvent, ExternalCliEngine, FallbackChallenge, FileReceipt, GatewayClient,
+    GatewayError, GatewayMode, GatewayProxy, GatewayProxyConfig, KeyringStore,
+    KeyringWithFallback,
+    LiveQuotaSnapshot, MAX_EXTERNAL_SKILL_BYTES, MediaProfileStore, MemoryError, MemoryKind,
+    MemoryOrigin, NativeCoreEngine, PerFolderWriteLock, PlanEntry, ProcessEnvConfig, Profile,
+    ProfileMode, ProjectMemoryEntry, ProjectSkillConsent, QuotaHeaders, QuotaZone, ReplyRef,
     RuntimeManifest, RuntimeProtocol, SecretError, SecretStorageKind, SecretString, Session,
     SessionGrants, SetupAction, SetupContext, SetupExecutionReport, SetupPlan, Storage,
     StorageError, TaskPhase, TaskStateRecord, TokenBudget, ToolExecutionStatus, ToolKind,
-    TurnOptions,
-    TurnStopReason, UndoReport, Usage,
-    UsageLedger, UsageWindowSummary, UserMode, VerifiedExecutable, WorkspaceJail,
-    add_memory_entry, canonical_endpoint_origin, clear_folder_memory, default_runtimes_dir,
-    delete_memory_entry, estimate_cost_micro_usd, estimate_memory_tokens, execute_setup_plan,
-    fetch_live_quota, format_credit_rate, format_credits, get_api_key_for_endpoint,
-    is_hubneuro_default_endpoint, isolated_profile_dir, list_memory_entries,
-    load_manifests_from_dir, next_chat_event, normalize_folder_id, redact_secrets, run_acp_turn,
-    run_agent_turn_with_options, run_doctor, scan_safe_project_facts, select_profile,
+    TrustLevel,
+    TransportEnd, TurnBudgets, TurnEvent, TurnId, TurnOptions, TurnStopReason, UndoGuardError,
+    UndoReport, UndoTarget, Usage, UsageWindowSummary, UserMode, VerifiedExecutable, WorkspaceJail,
+    add_memory_entry, canonical_endpoint_origin, clear_folder_memory, confirm_fallback,
+    context::{ImportSession, approve_installed, prepare_import, verify_installed_matches},
+    coordinate, default_runtimes_dir, delete_memory_entry,
+    estimate_memory_tokens, execute_setup_plan, fetch_live_quota,
+    format_credit_rate, get_api_key_for_endpoint,
+    inspect_workspace_context_summary, is_hubneuro_default_endpoint, isolated_profile_dir,
+    list_memory_entries, load_manifests_from_dir, normalize_folder_id,
+    read_file_bounded_no_symlink, reconcile_external_exit, redact_secrets, run_acp_turn,
+    run_agent_future_with_bridge, run_doctor, scan_safe_project_facts, select_profile,
     set_memory_pinned, validate_gateway_base_url,
 };
-use hubneuro_skills::{Skill, SkillMode, SkillRegistry};
+use hubneuro_skills::{
+    Applied, Candidate, Disposition, Omitted, Pick, ResolveInput, Scope, ScreenedImport, Severity,
+    Skill, SkillKey, SkillMode, SkillRegistry, SkillSource, Skip, SourceKind,
+    bundled_loaded_skills, resolve_skills, screen_import,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SkillImportToken {
+    workspace_epoch: u64,
+    import_epoch: u64,
+    preview_id: u64,
+}
+
+fn skill_import_token_matches(
+    active: Option<SkillImportToken>,
+    workspace_epoch: u64,
+    import_epoch: u64,
+    expected: SkillImportToken,
+) -> bool {
+    active == Some(expected)
+        && workspace_epoch == expected.workspace_epoch
+        && import_epoch == expected.import_epoch
+}
+
+struct SkillImportPreviewState {
+    preview_id: u64,
+    screened: ScreenedImport,
+    session: Option<ImportSession>,
+    installed_matches: bool,
+    installed_hint: Option<String>,
+}
 use tokio::sync::oneshot;
 
 use crate::advanced_view::{
@@ -74,13 +123,17 @@ use crate::advanced_view::{
     validate_byok_profile_form, validate_manifest_form,
 };
 
-use crate::diff_view::{ParsedDiff, parse_patch_preview, render_patch_preview_card};
+use crate::diff_view::{
+    ParsedDiff, is_system_impact_preview, parse_patch_preview, render_patch_preview_card,
+};
 use crate::helpers::{
-    AppShortcut, ErrorBannerAction, ErrorBannerTone, GatewayErrorBanner, MIN_WINDOW_HEIGHT,
+    AppShortcut, ErrorBannerAction, ErrorBannerTone, EscapeAction, GatewayErrorBanner,
+    MIN_WINDOW_HEIGHT,
     MIN_WINDOW_WIDTH, budget_chip_label, build_gateway_error_banner, ease_out,
     format_compact_tokens, format_gateway_error, format_stop_reason_notice, format_undo_status,
-    is_default_endpoint, load_initial_config, match_app_shortcut, mode_chip_label,
-    mode_subtitle_ru, remaining_secs, ru_plural, select_default_model_for_endpoint, session_title,
+    is_default_endpoint, load_initial_config_with_diag, match_app_shortcut, mode_chip_label,
+    mode_subtitle_ru, remaining_secs, resolve_escape_action, ru_plural,
+    select_default_model_for_endpoint, session_title,
     tool_action_label,
 };
 use crate::markdown::render_markdown_message;
@@ -88,13 +141,17 @@ use crate::media_view::{
     IMPROVE_IMAGE_PROMPT_SYSTEM, StudioCallbacks, StudioState, StudioTab, looks_like_media_prompt,
     open_folder_in_os, parse_edit_op, render_studio_view, sanitize_improved_prompt,
 };
+use crate::studio_state::{
+    CheckedEdit, Editor, OpKey, PendingStudioNav, QuotaView, Work, compute_edit_fingerprint,
+    consume_edit, op_key_is_current,
+};
 use crate::memory_view::{
     MEMORY_SECRET_ERROR_RU, MemoryViewCallbacks, render_memory_view, validate_new_memory_input,
 };
 use crate::popovers::{
-    MenuTrigger, ModelOptionView, PopoverChip, QuotaSummary, compute_cache_hit_pct,
-    compute_quota_summary, format_tokens_short, menu_row, model_menu_row, quota_level_color,
-    quota_popover_card,
+    MenuTrigger, ModelOptionView, PopoverChip, QuotaSummary, compute_cache_share, compute_meter,
+    compute_quota_summary, format_tokens_short, menu_row, meter_label, meter_ring_pct,
+    model_menu_row, quota_level_color, quota_popover_card,
 };
 use crate::projects::{
     ProjectGroup, UsageStats, compute_usage_stats, folder_display_name, format_relative_time,
@@ -102,7 +159,7 @@ use crate::projects::{
 };
 use crate::receipts::{
     ReceiptStatus, UiMessage, UndoConflict, group_receipts,
-    multi_checkpoint_change_sets, render_completion_badge, render_receipt_card,
+    multi_checkpoint_change_sets, render_completion_badge, render_receipt_card, suggested_undo,
 };
 use crate::suggestions::{
     NextActionKind, StarterCardKind, starter_task_cards, suggest_next_actions_v2,
@@ -217,6 +274,15 @@ enum UndoFailure {
     Message(String),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AppModal {
+    Delete {
+        session_id: i64,
+        title: String,
+        epoch: u64,
+    },
+}
+
 struct LiveStep {
     step_id: i64,
     tool_name: String,
@@ -249,6 +315,7 @@ enum BackendEvent {
     },
     Delta(String),
     Usage(Usage),
+    UsageReceipt(std::sync::Arc<hubneuro_core::UsageReceipt>),
     ToolActivity {
         step_id: i64,
         tool_name: String,
@@ -260,6 +327,22 @@ enum BackendEvent {
         denied: bool,
     },
     ToolDenied(String),
+    WriteUnconfirmed {
+        checkpoint_id: i64,
+        change_set_id: String,
+    },
+    SkillsApplied {
+        items: Vec<Applied>,
+        skipped: Vec<Omitted>,
+        total_chars: usize,
+    },
+    Waiting {
+        step: u32,
+        elapsed_secs: u32,
+    },
+    ProgressResumed {
+        step: u32,
+    },
     PlanUpdated(Vec<PlanEntry>),
     TaskStatusChanged {
         phase: TaskPhase,
@@ -274,9 +357,18 @@ enum BackendEvent {
         request: ApprovalRequest,
         reply: oneshot::Sender<ApprovalChoice>,
     },
+    ApprovalPrompt {
+        call_id: String,
+        tool_name: String,
+        view: hubneuro_core::security::ApprovalView,
+        diff: Option<hubneuro_core::DiffPayload>,
+        reply: oneshot::Sender<hubneuro_core::security::ApprovalReply>,
+    },
+    ProcessStarted,
     TurnFinished {
         session_id: i64,
         grants: SessionGrants,
+        grants_epoch: u64,
         outcome: TurnOutcome,
     },
     UndoFinished {
@@ -294,6 +386,7 @@ enum BackendEvent {
         receipts: Result<Vec<FileReceipt>, String>,
     },
     MediaStateLoaded {
+        op_key: OpKey,
         media_root: Option<PathBuf>,
         quota: Option<MediaQuotaSnapshot>,
         ffmpeg: Option<FfmpegInfo>,
@@ -301,12 +394,17 @@ enum BackendEvent {
         recent_speech: Vec<MediaAsset>,
         projects: Vec<MediaProject>,
         active_project: Option<MediaProjectBundle>,
+        media_profiles: Vec<MediaEndpointProfile>,
+        image_endpoint_status: Box<Result<EndpointSnapshot, String>>,
+        speech_endpoint_status: Box<Result<EndpointSnapshot, String>>,
         error: Option<String>,
     },
     MediaPromptImproved {
+        op_key: OpKey,
         result: Result<String, String>,
     },
     MediaTaskDone {
+        op_key: OpKey,
         status: Result<String, String>,
         quota: Option<MediaQuotaSnapshot>,
         recent_images: Option<Vec<MediaAsset>>,
@@ -315,13 +413,40 @@ enum BackendEvent {
         active_project: Option<MediaProjectBundle>,
         export_dir: Option<PathBuf>,
         render_path: Option<PathBuf>,
+        offer_draft_export: bool,
     },
     DoctorFinished(DoctorReport),
-    SupportDiagnosticsReady(String),
+    NetworkProbeFinished(Vec<hubneuro_core::doctor::DoctorCheck>),
+    UpdateCheckFinished {
+        result: UpdateCheckResult,
+        cache: UpdateCheckCache,
+    },
     SetupPlanFinished {
         report: SetupExecutionReport,
         installed_id: Option<String>,
     },
+}
+
+enum PendingReply {
+    Legacy(oneshot::Sender<ApprovalChoice>),
+    Bound {
+        id: hubneuro_core::security::ApprovalId,
+        kind: hubneuro_core::security::ApprovalKind,
+        reply: oneshot::Sender<hubneuro_core::security::ApprovalReply>,
+    },
+}
+
+impl PendingReply {
+    fn send_deny(self) {
+        match self {
+            PendingReply::Legacy(tx) => {
+                let _ = tx.send(ApprovalChoice::Deny);
+            }
+            PendingReply::Bound { id, reply, .. } => {
+                let _ = reply.send(hubneuro_core::security::ApprovalReply::Deny(id));
+            }
+        }
+    }
 }
 
 struct PendingApproval {
@@ -329,7 +454,9 @@ struct PendingApproval {
     tool_name: String,
     request: ApprovalRequest,
     parsed_diff: ParsedDiff,
-    reply: Option<oneshot::Sender<ApprovalChoice>>,
+    approval_id: Option<hubneuro_core::security::ApprovalId>,
+    approval_kind: Option<hubneuro_core::security::ApprovalKind>,
+    reply: Option<PendingReply>,
 }
 
 struct WorkerTurn {
@@ -344,18 +471,24 @@ struct WorkerTurn {
     is_hubneuro: bool,
     model: String,
     grants: SessionGrants,
+    grants_epoch: u64,
     force_write_tools: bool,
     forced_skill_id: Option<String>,
+    disabled_skill_ids: BTreeSet<String>,
     external_manifest: Option<RuntimeManifest>,
     cancellation: Cancellation,
+    diag: hubneuro_core::diagnostics::DiagHandle,
     sender: Sender<BackendEvent>,
 }
 
 struct HubNeuroApp {
     runtime: Arc<tokio::runtime::Runtime>,
     event_tx: Sender<BackendEvent>,
-    log_path: Option<PathBuf>,
+    diagnostics: diagnostics::DiagnosticsHandle,
     copy_diagnostics_busy: bool,
+    update_check_cache: UpdateCheckCache,
+    update_available: Option<UpdateAvailable>,
+    update_check_started: bool,
     storage_error: Option<String>,
 
     onboarded: bool,
@@ -374,6 +507,8 @@ struct HubNeuroApp {
     token_budget: TokenBudget,
     turn_tokens_used: u32,
     session_tokens_used: u32,
+    session_receipts: std::collections::BTreeMap<(u64, u64, u16), std::sync::Arc<hubneuro_core::UsageReceipt>>,
+    session_spend_samples: Vec<hubneuro_core::usage_view::SpendSample>,
     last_budget_reached: bool,
     last_budget_limit: Option<u32>,
     active_workspace: String,
@@ -397,12 +532,18 @@ struct HubNeuroApp {
     validating: bool,
     allow_plaintext_fallback: bool,
     fallback_consent_required: Option<String>,
+    fallback_challenge: Option<FallbackChallenge>,
+    fallback_edit_epoch: u64,
+    fallback_request_seq: u64,
     last_endpoint_origin: Option<String>,
+    workspace_epoch: u64,
+    active_modal: Option<AppModal>,
     pending_api_key_value: Option<String>,
     pending_model_value: Option<String>,
     status: Option<String>,
     status_is_error: bool,
     error_banner: Option<GatewayErrorBanner>,
+    last_submitted_prompt: Option<(String, bool)>,
     economy_notice: Option<(QuotaZone, String)>,
 
     storage: Option<Storage>,
@@ -417,7 +558,25 @@ struct HubNeuroApp {
     undoing_change_set: Option<String>,
     last_task_state: Option<TaskStateRecord>,
     pending_skill_id: Option<String>,
+    session_disabled_skills: BTreeMap<i64, BTreeSet<String>>,
+    next_build_disabled_skills: BTreeSet<String>,
+    next_build_draft_epoch: u64,
+    last_skills_applied: Vec<String>,
+    last_skills_skipped: Vec<Omitted>,
+    skill_import_open: bool,
+    skill_import_epoch: u64,
+    skill_import_preview_seq: u64,
+    skill_import_active_op: Option<SkillImportToken>,
+    skill_import_input: gpui::Entity<InputState>,
+    skill_import_preview: Option<SkillImportPreviewState>,
+    skill_import_error: Option<String>,
+    approved_external_consents: Vec<ProjectSkillConsent>,
+    approved_consents_folder: Option<(String, u64)>,
+    context_inventory_summary: Option<ContextInventorySummary>,
+    cost_breakdown_open: bool,
     grants: SessionGrants,
+    grants_epoch: u64,
+    live_grants: hubneuro_core::LiveGrantsController,
     pending_approval: Option<PendingApproval>,
     cancellation: Option<Cancellation>,
     retry_until: Option<Instant>,
@@ -439,6 +598,7 @@ struct HubNeuroApp {
     studio_edit_arg1: gpui::Entity<InputState>,
     studio_edit_arg2: gpui::Entity<InputState>,
     advanced: AdvancedState,
+    network_probe_cancel: Option<Cancellation>,
     adv_rt_id_input: gpui::Entity<InputState>,
     adv_rt_name_input: gpui::Entity<InputState>,
     adv_rt_exe_input: gpui::Entity<InputState>,
@@ -451,6 +611,27 @@ struct HubNeuroApp {
     _subscriptions: Vec<Subscription>,
 }
 
+fn trust_level_rank(level: TrustLevel) -> u8 {
+    match level {
+        TrustLevel::Standard => 0,
+        TrustLevel::WorkspaceAuto => 1,
+        TrustLevel::ExtendedPc => 2,
+    }
+}
+
+fn is_trust_downgrade(previous: TrustLevel, next: TrustLevel) -> bool {
+    trust_level_rank(next) < trust_level_rank(previous)
+}
+
+fn should_accept_turn_grants(
+    active_session_id: Option<i64>,
+    finished_session_id: i64,
+    active_epoch: u64,
+    finished_epoch: u64,
+) -> bool {
+    active_session_id == Some(finished_session_id) && active_epoch == finished_epoch
+}
+
 impl HubNeuroApp {
     fn new(
         window: &mut Window,
@@ -458,7 +639,8 @@ impl HubNeuroApp {
         config: AppConfig,
         initial_workspace: String,
         runtime: Arc<tokio::runtime::Runtime>,
-        log_path: Option<PathBuf>,
+        diagnostics: diagnostics::DiagnosticsHandle,
+        keyring_status: Option<String>,
     ) -> Self {
         window.set_rem_size(px(17.));
         let (event_tx, event_rx) = mpsc::channel();
@@ -548,6 +730,9 @@ impl HubNeuroApp {
         let studio_speech_text = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Введите текст на русском или английском…")
         });
+        let skill_import_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Вставьте содержимое SKILL.md (например, из SkillsMP)…")
+        });
         let studio_project_title = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Название ролика (например: Идея за 15 секунд)")
         });
@@ -630,9 +815,13 @@ impl HubNeuroApp {
                 |this, input, event: &InputEvent, window, cx| match event {
                     InputEvent::Change => {
                         let value = input.read(cx).value().trim().to_string();
-                        if canonical_endpoint_origin(&value).ok() != this.last_endpoint_origin {
+                        this.fallback_edit_epoch = this.fallback_edit_epoch.wrapping_add(1);
+                        if canonical_endpoint_origin(&value).ok() != this.last_endpoint_origin
+                            || this.fallback_challenge.is_some()
+                        {
                             this.allow_plaintext_fallback = false;
                             this.fallback_consent_required = None;
+                            this.fallback_challenge = None;
                         }
                     }
                     InputEvent::Blur => {
@@ -645,16 +834,20 @@ impl HubNeuroApp {
             cx.subscribe_in(
                 &api_key_input,
                 window,
-                |this, _input, event: &InputEvent, _window, cx| {
-                    if matches!(
-                        event,
-                        InputEvent::PressEnter {
-                            secondary: false,
-                            shift: false
-                        }
-                    ) {
+                |this, _input, event: &InputEvent, _window, cx| match event {
+                    InputEvent::Change => {
+                        this.fallback_edit_epoch = this.fallback_edit_epoch.wrapping_add(1);
+                        this.allow_plaintext_fallback = false;
+                        this.fallback_consent_required = None;
+                        this.fallback_challenge = None;
+                    }
+                    InputEvent::PressEnter {
+                        secondary: false,
+                        shift: false,
+                    } => {
                         this.validate_api_key(cx);
                     }
+                    _ => {}
                 },
             ),
             cx.subscribe_in(
@@ -672,6 +865,66 @@ impl HubNeuroApp {
                     }
                 },
             ),
+            cx.subscribe_in(
+                &studio_scene_prompt,
+                window,
+                |this, input, event: &InputEvent, _window, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        let val = input.read(cx).value().to_string();
+                        this.studio_on_scene_field_change(true, val);
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &studio_scene_narration,
+                window,
+                |this, input, event: &InputEvent, _window, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        let val = input.read(cx).value().to_string();
+                        this.studio_on_scene_field_change(false, val);
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &studio_edit_input,
+                window,
+                |this, _input, event: &InputEvent, _window, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        this.studio.invalidate_edit_plan();
+                        cx.notify();
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &studio_edit_arg1,
+                window,
+                |this, _input, event: &InputEvent, _window, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        this.studio.invalidate_edit_plan();
+                        cx.notify();
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &studio_edit_arg2,
+                window,
+                |this, _input, event: &InputEvent, _window, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        this.studio.invalidate_edit_plan();
+                        cx.notify();
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &skill_import_input,
+                window,
+                |this, _input, event: &InputEvent, _window, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        this.invalidate_skill_import();
+                        cx.notify();
+                    }
+                },
+            ),
         ];
 
         let onboarded = config.has_api_key();
@@ -685,14 +938,40 @@ impl HubNeuroApp {
             .as_ref()
             .and_then(|s| s.summarize_usage_windows(now_unix_secs()).ok())
             .unwrap_or_default();
+        let update_check_cache = load_update_check_cache();
+        let observed_prev_panic = diagnostics.observed_prev_panic;
+        let mut initial_status = storage_status.clone();
+        let mut initial_status_is_error = storage_status.is_some();
+        let mut append_initial_note = |note: Option<String>, is_error: bool| {
+            if let Some(note) = note {
+                initial_status = Some(match initial_status.take() {
+                    Some(prev) => format!("{prev} {note}"),
+                    None => note,
+                });
+                initial_status_is_error |= is_error;
+            }
+        };
+        append_initial_note(keyring_status, true);
+        if observed_prev_panic {
+            append_initial_note(
+                Some(
+                    "Предыдущий запуск завершился с ошибкой. Если это повторится, скопируйте диагностику в настройках."
+                        .to_owned(),
+                ),
+                false,
+            );
+        }
 
         spawn_event_pump(cx, event_rx);
 
         let mut app = Self {
             runtime,
             event_tx,
-            log_path,
+            diagnostics,
             copy_diagnostics_busy: false,
+            update_check_cache,
+            update_available: None,
+            update_check_started: false,
             storage_error: storage_status.clone(),
             onboarded,
             active_view,
@@ -709,6 +988,8 @@ impl HubNeuroApp {
             token_budget: TokenBudget::Auto,
             turn_tokens_used: 0,
             session_tokens_used: 0,
+            session_receipts: std::collections::BTreeMap::new(),
+            session_spend_samples: Vec::new(),
             last_budget_reached: false,
             last_budget_limit: None,
             active_workspace,
@@ -730,12 +1011,18 @@ impl HubNeuroApp {
             validating: false,
             allow_plaintext_fallback: false,
             fallback_consent_required: None,
+            fallback_challenge: None,
+            fallback_edit_epoch: 0,
+            fallback_request_seq: 0,
             last_endpoint_origin,
+            workspace_epoch: 0,
+            active_modal: None,
             pending_api_key_value: None,
             pending_model_value: None,
-            status_is_error: storage_status.is_some(),
-            status: storage_status,
+            status_is_error: initial_status_is_error,
+            status: initial_status,
             error_banner: None,
+            last_submitted_prompt: None,
             economy_notice: None,
             storage,
             sessions,
@@ -749,7 +1036,25 @@ impl HubNeuroApp {
             undoing_change_set: None,
             last_task_state: None,
             pending_skill_id: None,
+            session_disabled_skills: BTreeMap::new(),
+            next_build_disabled_skills: BTreeSet::new(),
+            next_build_draft_epoch: 1,
+            last_skills_applied: Vec::new(),
+            last_skills_skipped: Vec::new(),
+            skill_import_open: false,
+            skill_import_epoch: 0,
+            skill_import_preview_seq: 0,
+            skill_import_active_op: None,
+            skill_import_input,
+            skill_import_preview: None,
+            skill_import_error: None,
+            approved_external_consents: Vec::new(),
+            approved_consents_folder: None,
+            context_inventory_summary: None,
+            cost_breakdown_open: false,
             grants: SessionGrants::new(),
+            grants_epoch: 0,
+            live_grants: hubneuro_core::LiveGrantsController::new(0),
             pending_approval: None,
             cancellation: None,
             retry_until: None,
@@ -769,6 +1074,7 @@ impl HubNeuroApp {
             studio_edit_arg1,
             studio_edit_arg2,
             advanced: AdvancedState::new(),
+            network_probe_cancel: None,
             adv_rt_id_input,
             adv_rt_name_input,
             adv_rt_exe_input,
@@ -784,6 +1090,7 @@ impl HubNeuroApp {
         if app.config.has_api_key() {
             app.spawn_models_refresh();
         }
+        app.spawn_update_check();
         app.refresh_media_state(cx);
         app.refresh_memory_entries();
         if app.config.advanced_mode {
@@ -802,6 +1109,66 @@ impl HubNeuroApp {
         self.status = Some(message.into());
         self.status_is_error = is_error;
         cx.notify();
+    }
+
+    fn cancel_active_turn_for_permission_change(&mut self) {
+        if let Some(mut approval) = self.pending_approval.take()
+            && let Some(reply) = approval.reply.take()
+        {
+            reply.send_deny();
+        }
+        if self.streaming && !self.cancelling {
+            if let Some(cancellation) = &self.cancellation {
+                cancellation.cancel();
+            }
+            self.cancelling = true;
+        }
+    }
+
+    fn bump_grants_epoch(&mut self) {
+        self.grants_epoch = self.grants_epoch.wrapping_add(1);
+        self.live_grants.advance_to(self.grants_epoch);
+    }
+
+    fn reset_grants_standard(&mut self) {
+        self.grants = SessionGrants::new();
+        self.bump_grants_epoch();
+        self.cancel_active_turn_for_permission_change();
+    }
+
+    fn set_trust_level(&mut self, level: TrustLevel, cx: &mut Context<Self>) {
+        let previous = self.grants.trust_level();
+        if previous == level {
+            return;
+        }
+        let downgrade = is_trust_downgrade(previous, level);
+        self.grants.set_trust_level(level);
+        self.bump_grants_epoch();
+        if downgrade {
+            self.cancel_active_turn_for_permission_change();
+        } else if let Some(mut approval) = self.pending_approval.take()
+            && let Some(reply) = approval.reply.take()
+        {
+            reply.send_deny();
+        }
+        self.refresh_context_inventory_state();
+        self.set_status(
+            format!("Уровень доступа: {}.", level.label_ru()),
+            false,
+            cx,
+        );
+    }
+
+    fn revoke_all_permissions(&mut self, cx: &mut Context<Self>) {
+        self.grants.revoke_all();
+        self.bump_grants_epoch();
+        self.cancel_active_turn_for_permission_change();
+        self.refresh_context_inventory_state();
+        self.set_status(
+            "Все разрешения сессии отозваны. Запущенные действия остановлены.".to_owned(),
+            false,
+            cx,
+        );
     }
 
     fn pick_project_folder(&mut self, cx: &mut Context<Self>) {
@@ -852,6 +1219,43 @@ impl HubNeuroApp {
             };
             let _ = tx.send(BackendEvent::ModelsRefreshed { generation, result });
         });
+    }
+
+    fn spawn_update_check(&mut self) {
+        if self.update_check_started {
+            return;
+        }
+        self.update_check_started = true;
+        let config = self.config.clone();
+        let mut cache = self.update_check_cache.clone();
+        let tx = self.event_tx.clone();
+        let diagnostics = self.diagnostics.clone();
+        let current_semver = current_app_semver(env!("CARGO_PKG_VERSION"), UpdateChannel::Beta);
+        self.runtime.spawn(async move {
+            let started = Instant::now();
+            let result = fetch_desktop_update_check(
+                &config,
+                &current_semver,
+                UpdateChannel::Beta,
+                &mut cache,
+                now_unix_secs(),
+                false,
+            )
+            .await;
+            let elapsed_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+            diagnostics.emit_event(DiagEvent::UpdateCheckFinished(UpdateCheckDiagFields {
+                outcome: result.outcome(),
+                elapsed_ms,
+            }));
+            let _ = tx.send(BackendEvent::UpdateCheckFinished { result, cache });
+        });
+    }
+
+    fn dismiss_update_available(&mut self, version: &str, cx: &mut Context<Self>) {
+        self.update_check_cache.dismissed_version = Some(version.to_owned());
+        save_update_check_cache(&self.update_check_cache);
+        self.update_available = None;
+        cx.notify();
     }
 
     fn refresh_quota(&mut self, cx: &mut Context<Self>) {
@@ -912,8 +1316,20 @@ impl HubNeuroApp {
             return;
         }
         self.last_endpoint_origin = new_origin.clone();
+        self.fallback_edit_epoch = self.fallback_edit_epoch.wrapping_add(1);
         self.allow_plaintext_fallback = false;
         self.fallback_consent_required = None;
+        self.fallback_challenge = None;
+        self.pending_skill_id = None;
+        self.reset_grants_standard();
+        self.quota = LiveQuotaSnapshot::default();
+        self.usage_windows = UsageWindowSummary::default();
+        self.workspace_epoch = self.workspace_epoch.wrapping_add(1);
+        self.studio.studio_epoch = self.studio.studio_epoch.wrapping_add(1);
+        self.studio.active_op = None;
+        self.studio.quota = None;
+        self.studio.quota_view = QuotaView::Loading;
+        self.studio.invalidate_edit_plan();
 
         let saved_key = new_origin
             .as_ref()
@@ -934,6 +1350,9 @@ impl HubNeuroApp {
         if !enabled {
             let was_external = self.advanced.active_runtime_id.is_some();
             self.advanced.reset_to_native();
+            if was_external {
+                self.pending_skill_id = None;
+            }
             if was_external && self.streaming {
                 if let Some(cancellation) = &self.cancellation {
                     cancellation.cancel();
@@ -941,7 +1360,7 @@ impl HubNeuroApp {
                 if let Some(mut approval) = self.pending_approval.take()
                     && let Some(reply) = approval.reply.take()
                 {
-                    let _ = reply.send(ApprovalChoice::Deny);
+                    reply.send_deny();
                 }
                 self.cancelling = true;
             }
@@ -958,7 +1377,17 @@ impl HubNeuroApp {
         }
     }
 
+    fn sync_probe_target(&mut self) {
+        let origin = crate::advanced_view::display_probe_origin(&self.config.api_base_url);
+        let url = origin
+            .as_ref()
+            .and_then(|_| validate_gateway_base_url(&self.config.api_base_url).ok());
+        self.advanced.probe_target_origin = origin.filter(|_| url.is_some());
+        self.advanced.probe_target_url = url;
+    }
+
     fn refresh_advanced_state(&mut self) {
+        self.sync_probe_target();
         let runtimes_dir = default_runtimes_dir();
         let mut runtimes = Vec::new();
         if let Some(dir) = runtimes_dir.as_deref() {
@@ -1050,7 +1479,329 @@ impl HubNeuroApp {
             .and_then(|path| MediaProfileStore::load_profiles(path).ok())
             .unwrap_or_default();
         self.advanced.media_profiles_path = profiles_path;
-        self.advanced.media_profiles = profiles;
+        self.advanced.media_profiles = profiles.clone();
+        self.studio.media_profiles = profiles;
+        self.refresh_context_inventory_state();
+        self.advanced.context_summary = self.context_inventory_summary.clone();
+    }
+
+    fn refresh_context_inventory_state(&mut self) {
+        let Some(storage) = self.storage.as_ref() else {
+            self.approved_external_consents.clear();
+            self.approved_consents_folder = None;
+            self.context_inventory_summary = None;
+            return;
+        };
+        let ws = self.active_workspace.trim();
+        if ws.is_empty() {
+            self.approved_external_consents.clear();
+            self.approved_consents_folder = None;
+            self.context_inventory_summary = None;
+            return;
+        }
+        let jail = WorkspaceJail::new(ws).ok();
+        let folder_id = jail
+            .as_ref()
+            .map(|j| normalize_folder_id(j.root()))
+            .unwrap_or_else(|| normalize_folder_id(std::path::Path::new(ws)));
+        self.approved_external_consents = storage
+            .list_project_skill_consents(&folder_id)
+            .unwrap_or_default();
+        self.approved_consents_folder = Some((folder_id, self.workspace_epoch));
+        let session_id = self.active_session_id.unwrap_or(0);
+        let profile = match self.mode {
+            UserMode::Code => Profile::Code,
+            UserMode::Web => Profile::Web,
+            UserMode::Eco | UserMode::Auto => Profile::Eco,
+        };
+        self.context_inventory_summary = Some(inspect_workspace_context_summary(
+            storage,
+            jail.as_ref(),
+            session_id,
+            profile,
+            &self.grants,
+            1,
+        ));
+    }
+
+    fn next_skill_import_preview_id(&mut self) -> u64 {
+        self.skill_import_preview_seq = self.skill_import_preview_seq.wrapping_add(1);
+        self.skill_import_preview_seq
+    }
+
+    fn pick_skill_md_file(&mut self, cx: &mut Context<Self>) {
+        self.invalidate_skill_import();
+        let preview_id = self.next_skill_import_preview_id();
+        let token = SkillImportToken {
+            workspace_epoch: self.workspace_epoch,
+            import_epoch: self.skill_import_epoch,
+            preview_id,
+        };
+        self.skill_import_active_op = Some(token);
+        cx.notify();
+
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Выберите локальный файл SKILL.md".into()),
+        });
+        cx.spawn(async move |this: WeakEntity<HubNeuroApp>, cx| {
+            let Ok(Ok(Some(paths))) = receiver.await else {
+                let _ = this.update(cx, |app, _cx| {
+                    if app.skill_import_active_op == Some(token) {
+                        app.skill_import_active_op = None;
+                    }
+                });
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                let _ = this.update(cx, |app, _cx| {
+                    if app.skill_import_active_op == Some(token) {
+                        app.skill_import_active_op = None;
+                    }
+                });
+                return;
+            };
+            let _ = this.update(cx, |app, cx| {
+                if !skill_import_token_matches(
+                    app.skill_import_active_op,
+                    app.workspace_epoch,
+                    app.skill_import_epoch,
+                    token,
+                ) {
+                    return;
+                }
+                match read_file_bounded_no_symlink(&path, MAX_EXTERNAL_SKILL_BYTES) {
+                    Ok(bytes) => {
+                        app.skill_import_active_op = None;
+                        app.inspect_skill_import_bytes_with_id(bytes, token.preview_id, cx);
+                    }
+                    Err(err) => {
+                        app.invalidate_skill_import();
+                        app.skill_import_error = Some(err.to_string());
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn invalidate_skill_import(&mut self) {
+        self.skill_import_epoch = self.skill_import_epoch.wrapping_add(1);
+        self.skill_import_active_op = None;
+        self.skill_import_preview = None;
+        self.skill_import_error = None;
+    }
+
+    fn inspect_skill_import_bytes(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
+        self.invalidate_skill_import();
+        let preview_id = self.next_skill_import_preview_id();
+        self.inspect_skill_import_bytes_with_id(bytes, preview_id, cx);
+    }
+
+    fn inspect_skill_import_bytes_with_id(
+        &mut self,
+        bytes: Vec<u8>,
+        preview_id: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let ws = self.active_workspace.trim().to_owned();
+        if ws.is_empty() {
+            let screened = screen_import(&bytes, None, SourceKind::ProjectSkill);
+            let hint = if let Some(id) = screened.id.as_ref() {
+                format!(
+                    "Откройте папку проекта, скопируйте файл в .hubneuro/skills/{}/SKILL.md и выполните проверку ещё раз.",
+                    id.as_str()
+                )
+            } else {
+                "Откройте папку проекта, чтобы проверить и разрешить навык для неё.".to_owned()
+            };
+            self.skill_import_preview = Some(SkillImportPreviewState {
+                preview_id,
+                screened,
+                session: None,
+                installed_matches: false,
+                installed_hint: Some(hint),
+            });
+            self.skill_import_error = None;
+            cx.notify();
+            return;
+        }
+
+        let jail = match WorkspaceJail::new(&ws) {
+            Ok(jail) => jail,
+            Err(err) => {
+                self.invalidate_skill_import();
+                self.skill_import_error = Some(format!("Не удалось открыть папку проекта: {err}"));
+                cx.notify();
+                return;
+            }
+        };
+
+        match prepare_import(&jail, bytes, self.skill_import_epoch) {
+            Ok((screened, session)) => {
+                let (installed_matches, installed_hint) = if let Some(sess) = session.as_ref() {
+                    match verify_installed_matches(&jail, &sess.binding) {
+                        Ok(true) => (true, None),
+                        Ok(false) => (
+                            false,
+                            Some(format!(
+                                "Скопируйте проверенный файл в .hubneuro/skills/{}/SKILL.md и нажмите проверку ещё раз, чтобы включить кнопку разрешения.",
+                                sess.binding.id.as_str()
+                            )),
+                        ),
+                        Err(err) => (false, Some(err.to_string())),
+                    }
+                } else {
+                    (false, None)
+                };
+                self.skill_import_preview = Some(SkillImportPreviewState {
+                    preview_id,
+                    screened,
+                    session,
+                    installed_matches,
+                    installed_hint,
+                });
+                self.skill_import_error = None;
+            }
+            Err(err) => {
+                self.invalidate_skill_import();
+                self.skill_import_error = Some(err.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    fn approve_skill_import(&mut self, expected_preview_id: u64, cx: &mut Context<Self>) {
+        if !self
+            .skill_import_preview
+            .as_ref()
+            .is_some_and(|state| state.preview_id == expected_preview_id)
+        {
+            self.skill_import_error =
+                Some("Карточка проверки устарела — выполните проверку SKILL.md заново.".to_owned());
+            cx.notify();
+            return;
+        }
+        let Some(preview_state) = self.skill_import_preview.take() else {
+            return;
+        };
+        let current_epoch = self.skill_import_epoch;
+        self.skill_import_epoch = self.skill_import_epoch.wrapping_add(1);
+        self.skill_import_active_op = None;
+        if preview_state.screened.disposition == Disposition::Block {
+            self.skill_import_error = Some(
+                "Импорт заблокирован проверкой безопасности: исправьте отмеченные проблемы.".to_owned(),
+            );
+            cx.notify();
+            return;
+        }
+        if preview_state.screened.disposition == Disposition::ReviewOnly {
+            self.skill_import_error = Some(
+                "Навык на проверке: устраните подозрительные инструкции перед подключением."
+                    .to_owned(),
+            );
+            cx.notify();
+            return;
+        }
+        let ws = self.active_workspace.trim().to_owned();
+        if ws.is_empty() {
+            self.skill_import_error =
+                Some("Откройте папку проекта, чтобы сохранить разрешение для этой папки.".to_owned());
+            cx.notify();
+            return;
+        }
+        let Some(session) = preview_state.session else {
+            self.skill_import_error = Some(
+                "В SKILL.md не найдено допустимое поле id или name для привязки согласия."
+                    .to_owned(),
+            );
+            cx.notify();
+            return;
+        };
+        let Some(storage) = self.storage.as_ref() else {
+            self.skill_import_error = Some("Хранилище недоступно.".to_owned());
+            cx.notify();
+            return;
+        };
+        let jail = match WorkspaceJail::new(&ws) {
+            Ok(jail) => jail,
+            Err(err) => {
+                self.skill_import_error = Some(format!("Не удалось открыть папку проекта: {err}"));
+                cx.notify();
+                return;
+            }
+        };
+        let skill_id = session.binding.id.as_str().to_owned();
+        match approve_installed(storage, &jail, session, current_epoch) {
+            Ok(_) => {
+                self.skill_import_error = None;
+                self.skill_import_open = false;
+                self.refresh_context_inventory_state();
+                self.set_status(
+                    format!("Разрешение для навыка «{skill_id}» сохранено для этой папки."),
+                    false,
+                    cx,
+                );
+            }
+            Err(err) => {
+                self.skill_import_error = Some(err.to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    fn revoke_external_consent(
+        &mut self,
+        expected_folder_id: &str,
+        expected_epoch: u64,
+        source_key: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.invalidate_skill_import();
+        self.cost_breakdown_open = false;
+        self.context_inventory_summary = None;
+        let ws = self.active_workspace.trim().to_owned();
+        if ws.is_empty() {
+            cx.notify();
+            return;
+        }
+        let current_folder_id = WorkspaceJail::new(&ws)
+            .map(|j| normalize_folder_id(j.root()))
+            .unwrap_or_else(|_| normalize_folder_id(std::path::Path::new(&ws)));
+        if self.workspace_epoch != expected_epoch || current_folder_id != expected_folder_id {
+            self.refresh_context_inventory_state();
+            self.set_status(
+                "Рабочая папка изменилась — обновите список разрешений.",
+                true,
+                cx,
+            );
+            return;
+        }
+        let Some(storage) = self.storage.as_ref() else {
+            self.set_status("Хранилище недоступно — не удалось отозвать доступ.", true, cx);
+            return;
+        };
+        match storage.revoke_source(&current_folder_id, source_key) {
+            Ok(true) => {
+                self.refresh_context_inventory_state();
+                self.set_status(
+                    "Доступ отозван. Материал исключён из следующих запросов.",
+                    false,
+                    cx,
+                );
+            }
+            Ok(false) => {
+                self.refresh_context_inventory_state();
+                self.set_status("Уже отключено.", false, cx);
+            }
+            Err(err) => {
+                self.context_inventory_summary = None;
+                self.set_status(format!("Не удалось отозвать доступ: {err}"), true, cx);
+            }
+        }
 
         if self.advanced.setup_plan_preview.is_none() {
             self.advanced.setup_plan_preview = Some(SetupPlan::new(vec![
@@ -1070,7 +1821,7 @@ impl HubNeuroApp {
             if let Some(mut approval) = self.pending_approval.take()
                 && let Some(reply) = approval.reply.take()
             {
-                let _ = reply.send(ApprovalChoice::Deny);
+                reply.send_deny();
             }
             self.cancelling = true;
         }
@@ -1299,18 +2050,105 @@ impl HubNeuroApp {
             return;
         }
         self.advanced.doctor_running = true;
+        self.sync_probe_target();
         self.advanced.status = Some(("Выполняется диагностика окружения…".to_owned(), false));
         let config = self.config.clone();
+        let workspace = self.active_workspace.trim().to_owned();
         let sender = self.event_tx.clone();
         cx.notify();
 
         std::thread::spawn(move || {
-            let report = run_doctor(DoctorInput {
+            let mut report = run_doctor(DoctorInput {
                 config: Some(&config),
                 ..DoctorInput::default()
             });
+            if !workspace.is_empty() {
+                let ws_check = hubneuro_core::doctor::check_workspace_access(
+                    std::path::Path::new(&workspace),
+                    &hubneuro_core::doctor::SafeAccessProbe,
+                );
+                report.checks.push(ws_check);
+            }
             let _ = sender.send(BackendEvent::DoctorFinished(report));
         });
+    }
+
+    fn run_network_probe(&mut self, expected_origin: String, cx: &mut Context<Self>) {
+        if self.advanced.network_probe_running {
+            return;
+        }
+        let current_origin = crate::advanced_view::display_probe_origin(&self.config.api_base_url);
+        if self.advanced.probe_target_origin.as_deref() != Some(expected_origin.as_str())
+            || current_origin.as_deref() != Some(expected_origin.as_str())
+        {
+            self.sync_probe_target();
+            self.advanced.status = Some((
+                "Адрес шлюза изменился — проверьте обновлённую цель и нажмите «Проверить соединение» ещё раз."
+                    .to_owned(),
+                true,
+            ));
+            cx.notify();
+            return;
+        }
+        let Some(bound_url) = self.advanced.probe_target_url.clone() else {
+            self.sync_probe_target();
+            self.advanced.status = Some((
+                "Некорректный адрес шлюза для проверки соединения.".to_owned(),
+                true,
+            ));
+            cx.notify();
+            return;
+        };
+        let Some(consent) = hubneuro_core::doctor::ProbeConsent::for_origin(&bound_url) else {
+            self.advanced.status = Some((
+                "Не удалось подтвердить безопасный адрес для проверки соединения.".to_owned(),
+                true,
+            ));
+            cx.notify();
+            return;
+        };
+        let plan = hubneuro_core::doctor::ProbePlan {
+            origin: bound_url,
+            route: hubneuro_core::Api::ChatCompletions,
+            timeout: hubneuro_core::doctor::MAX_PROBE_TIMEOUT,
+        };
+        let cancel = Cancellation::new();
+        self.network_probe_cancel = Some(cancel.clone());
+        self.advanced.network_probe_running = true;
+        self.advanced.status = Some((
+            format!("Проверяю соединение с {expected_origin} (только GET /models, без ключа)…"),
+            false,
+        ));
+        let sender = self.event_tx.clone();
+        cx.notify();
+
+        std::thread::spawn(move || {
+            let checks = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt.block_on(hubneuro_core::doctor::diagnose_route(&plan, &consent, &cancel)),
+                Err(err) => vec![hubneuro_core::DoctorCheck {
+                    id: "network_probe".to_owned(),
+                    status: hubneuro_core::CheckStatus::Fail,
+                    code: "probe_runtime_failed".to_owned(),
+                    message_ru: format!(
+                        "Не удалось запустить проверку соединения: {}",
+                        redact_secrets(&err.to_string())
+                    ),
+                    remediation: None,
+                }],
+            };
+            let _ = sender.send(BackendEvent::NetworkProbeFinished(checks));
+        });
+    }
+
+    fn cancel_network_probe(&mut self, cx: &mut Context<Self>) {
+        if let Some(cancel) = self.network_probe_cancel.as_ref() {
+            cancel.cancel();
+        }
+        self.advanced.status = Some(("Отменяю проверку соединения…".to_owned(), false));
+        cx.notify();
     }
 
     fn copy_support_diagnostics(&mut self, cx: &mut Context<Self>) {
@@ -1318,77 +2156,47 @@ impl HubNeuroApp {
             return;
         }
         self.copy_diagnostics_busy = true;
-        let config = self.config.clone();
-        let log_path = self.log_path.clone();
-        let sender = self.event_tx.clone();
-        let current_model = self.model_input.read(cx).value().trim().to_owned();
-        let active_model = if !self.active_turn_model.trim().is_empty() {
-            self.active_turn_model.trim().to_owned()
-        } else {
-            current_model
-        };
-        let gateway_status = self
-            .quota
-            .gateway_status
+        let doctor_checks: Vec<diagnostics::SupportDoctorCheck> = self
+            .advanced
+            .doctor_report
             .as_ref()
-            .map(|st| st.overall_label.clone())
-            .or_else(|| self.status.clone());
-        let last_model_status = self.quota.gateway_status.as_ref().and_then(|st| {
-            st.services
-                .iter()
-                .find(|s| s.id.eq_ignore_ascii_case(&active_model))
-                .map(|s| match s.avg_latency_ms_24h {
-                    Some(ms) if ms > 0 => format!("{} · {:.1}с", s.status_label, ms as f64 / 1000.0),
-                    _ => s.status_label.clone(),
-                })
-        });
-        let cached_doctor = self.advanced.doctor_report.clone();
-        self.status = Some("Собираю безопасный отчёт диагностики…".to_owned());
+            .map(|report| {
+                report
+                    .checks
+                    .iter()
+                    .map(|check| diagnostics::SupportDoctorCheck {
+                        id: check.id.clone(),
+                        status_label_ru: check.status.label_ru(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let events = diagnostics::collect_recent_events(
+            &self.diagnostics.logger,
+            self.diagnostics.log_path.as_deref(),
+        );
+        let report = diagnostics::build_support_diagnostics_report(
+            &diagnostics::SupportDiagnosticsInput {
+                version: env!("CARGO_PKG_VERSION"),
+                os: OsKind::current(),
+                arch: ArchKind::current(),
+                graphics_backend: GraphicsBackend::from_label(diagnostics::detect_graphics_backend()),
+                has_api_key: self.config.has_api_key(),
+                is_default_endpoint: is_default_endpoint(&self.config.api_base_url),
+                ffmpeg_available: self.studio.ffmpeg_info.is_some(),
+                proxy: diagnostics::ProxyEnvFlags::from_env(),
+                doctor_checks: &doctor_checks,
+                events: &events,
+            },
+        );
+        cx.write_to_clipboard(ClipboardItem::new_string(report));
+        self.copy_diagnostics_busy = false;
+        self.status = Some(
+            "Диагностика скопирована (без ключей и паролей). Можно отправить в чат поддержки."
+                .to_owned(),
+        );
         self.status_is_error = false;
         cx.notify();
-
-        std::thread::spawn(move || {
-            let doctor_report = cached_doctor.unwrap_or_else(|| {
-                run_doctor(DoctorInput {
-                    config: Some(&config),
-                    ..DoctorInput::default()
-                })
-            });
-            let ffmpeg_summary = match detect_ffmpeg(None) {
-                Some(info) => format!("найден ({})", info.version),
-                None => "не найден (экспорт комплекта работает без FFmpeg)".to_owned(),
-            };
-            let exact_key = (!config.api_key.is_empty()).then_some(config.api_key.expose_secret());
-            let log_tail = log_path
-                .as_deref()
-                .map(|path| {
-                    diagnostics::read_log_tail_redacted(
-                        path,
-                        diagnostics::DIAGNOSTICS_LOG_TAIL_LINES,
-                        exact_key,
-                    )
-                })
-                .unwrap_or_else(|| "Путь к app.log недоступен.".to_owned());
-            let report = diagnostics::build_support_diagnostics_report(
-                &diagnostics::SupportDiagnosticsInput {
-                    version: env!("CARGO_PKG_VERSION"),
-                    os: std::env::consts::OS,
-                    arch: std::env::consts::ARCH,
-                    backend: diagnostics::detect_graphics_backend(),
-                    api_base_url: &config.api_base_url,
-                    has_api_key: config.has_api_key(),
-                    exact_api_key: exact_key,
-                    gateway_status: gateway_status.as_deref(),
-                    last_model: (!active_model.is_empty()).then_some(active_model.as_str()),
-                    last_model_status: last_model_status.as_deref(),
-                    ffmpeg_summary: &ffmpeg_summary,
-                    proxy: diagnostics::ProxyEnvFlags::from_env(),
-                    doctor_report: Some(&doctor_report),
-                    log_tail: &log_tail,
-                },
-            );
-            let _ = sender.send(BackendEvent::SupportDiagnosticsReady(report));
-        });
     }
 
     fn copy_doctor_json(&mut self, cx: &mut Context<Self>) {
@@ -1494,6 +2302,7 @@ impl HubNeuroApp {
                     false,
                 ));
                 self.refresh_advanced_state();
+                self.refresh_media_state(cx);
             }
             Err(err) => {
                 self.advanced.status = Some((err.user_message_ru(), true));
@@ -1521,11 +2330,24 @@ impl HubNeuroApp {
         };
         match MediaProfileStore::delete_profile(&path, &store, &id) {
             Ok(_) => {
+                let mut reset_studio = false;
+                if self.studio.image_recipient.saved_id() == Some(id.as_str()) {
+                    self.studio.image_recipient = Recipient::AppDefault;
+                    reset_studio = true;
+                }
+                if self.studio.speech_recipient.saved_id() == Some(id.as_str()) {
+                    self.studio.speech_recipient = Recipient::AppDefault;
+                    reset_studio = true;
+                }
+                if reset_studio {
+                    self.studio.studio_epoch = self.studio.studio_epoch.wrapping_add(1);
+                }
                 self.advanced.status = Some((
                     format!("Медиа-профиль «{id}» и его ключ удалены."),
                     false,
                 ));
                 self.refresh_advanced_state();
+                self.refresh_media_state(cx);
             }
             Err(err) => {
                 self.advanced.status = Some((err.user_message_ru(), true));
@@ -1687,6 +2509,22 @@ impl HubNeuroApp {
                     move |_, cx| {
                         if let Some(view) = view.upgrade() {
                             view.update(cx, |this, cx| this.run_doctor_diagnostics(cx));
+                        }
+                    }
+                }),
+                on_probe_network: Box::new({
+                    let view = view.clone();
+                    move |origin, _, cx| {
+                        if let Some(view) = view.upgrade() {
+                            view.update(cx, |this, cx| this.run_network_probe(origin, cx));
+                        }
+                    }
+                }),
+                on_cancel_network_probe: Box::new({
+                    let view = view.clone();
+                    move |_, cx| {
+                        if let Some(view) = view.upgrade() {
+                            view.update(cx, |this, cx| this.cancel_network_probe(cx));
                         }
                     }
                 }),
@@ -2081,6 +2919,8 @@ impl HubNeuroApp {
     fn reset_session_counters(&mut self) {
         self.turn_tokens_used = 0;
         self.session_tokens_used = 0;
+        self.session_receipts.clear();
+        self.session_spend_samples.clear();
         self.last_budget_reached = false;
         self.last_budget_limit = None;
         self.live_steps.clear();
@@ -2099,6 +2939,10 @@ impl HubNeuroApp {
         }
         self.collapsed_projects.remove(&key);
         self.active_workspace = key;
+        self.workspace_epoch = self.workspace_epoch.wrapping_add(1);
+        self.invalidate_skill_import();
+        self.pending_skill_id = None;
+        self.active_modal = None;
         self.memory_confirm_clear = false;
         self.memory_status = None;
         self.refresh_memory_entries();
@@ -2110,8 +2954,7 @@ impl HubNeuroApp {
         self.undo_conflict_change_sets.clear();
         self.expanded_diff_keys.clear();
         self.last_task_state = None;
-        self.grants.clear();
-        self.pending_approval = None;
+        self.reset_grants_standard();
         self.reset_session_counters();
         self.active_view = ActiveView::Chat;
         self.status = None;
@@ -2146,6 +2989,10 @@ impl HubNeuroApp {
             self.refresh_memory_entries();
         }
         self.active_session_id = None;
+        self.workspace_epoch = self.workspace_epoch.wrapping_add(1);
+        self.invalidate_skill_import();
+        self.pending_skill_id = None;
+        self.active_modal = None;
         self.messages.clear();
         self.checkpoints.clear();
         self.receipts.clear();
@@ -2153,10 +3000,10 @@ impl HubNeuroApp {
         self.undo_conflict_change_sets.clear();
         self.expanded_diff_keys.clear();
         self.last_task_state = None;
-        self.grants.clear();
-        self.pending_approval = None;
+        self.reset_grants_standard();
         self.retry_until = None;
         self.error_banner = None;
+        self.last_submitted_prompt = None;
         self.economy_notice = None;
         self.reset_session_counters();
         self.status = None;
@@ -2194,8 +3041,11 @@ impl HubNeuroApp {
         let key = if new_origin != self.last_endpoint_origin {
             // Never send a key entered or loaded for a previous origin to a new server.
             self.last_endpoint_origin = new_origin;
+            self.fallback_edit_epoch = self.fallback_edit_epoch.wrapping_add(1);
             self.allow_plaintext_fallback = false;
             self.fallback_consent_required = None;
+            self.fallback_challenge = None;
+            self.reset_grants_standard();
             let stored = KeyringWithFallback::default_store()
                 .and_then(|store| get_api_key_for_endpoint(&store, &endpoint).ok().flatten())
                 .filter(|secret| !secret.is_empty())
@@ -2224,6 +3074,8 @@ impl HubNeuroApp {
 
         self.validating = true;
         self.fallback_consent_required = None;
+        self.fallback_challenge = None;
+        self.allow_plaintext_fallback = false;
         self.status = Some("Проверяем ключ и список моделей…".to_owned());
         self.status_is_error = false;
         cx.notify();
@@ -2342,6 +3194,10 @@ impl HubNeuroApp {
         };
 
         self.active_session_id = Some(session_id);
+        self.workspace_epoch = self.workspace_epoch.wrapping_add(1);
+        self.invalidate_skill_import();
+        self.pending_skill_id = None;
+        self.active_modal = None;
         match self.session_workspace(session_id) {
             Some(workspace) => {
                 let key = normalize_project_key(&workspace);
@@ -2375,10 +3231,10 @@ impl HubNeuroApp {
         self.undo_conflicts.clear();
         self.undo_conflict_change_sets.clear();
         self.expanded_diff_keys.clear();
-        self.grants.clear();
-        self.pending_approval = None;
+        self.reset_grants_standard();
         self.retry_until = None;
         self.error_banner = None;
+        self.last_submitted_prompt = None;
         self.reset_session_counters();
         self.chat_scroll.scroll_to_bottom();
         self.status = None;
@@ -2387,29 +3243,34 @@ impl HubNeuroApp {
         cx.notify();
     }
 
-    fn delete_session(&mut self, session_id: i64, cx: &mut Context<Self>) {
-        if self.is_busy() {
+    fn delete_session(&mut self, session_id: i64, expected_epoch: u64, cx: &mut Context<Self>) {
+        if self.is_busy() || self.workspace_epoch != expected_epoch {
+            self.active_modal = None;
+            cx.notify();
             return;
         }
         let result = match self.storage.as_ref() {
             Some(storage) => storage.delete_session(session_id),
             None => {
+                self.active_modal = None;
                 self.set_status("История чатов недоступна.", true, cx);
                 return;
             }
         };
         match result {
             Ok(_) => {
+                self.active_modal = None;
                 if self.active_session_id == Some(session_id) {
                     self.active_session_id = None;
+                    self.workspace_epoch = self.workspace_epoch.wrapping_add(1);
+                    self.pending_skill_id = None;
                     self.messages.clear();
                     self.checkpoints.clear();
                     self.receipts.clear();
                     self.undo_conflicts.clear();
                     self.undo_conflict_change_sets.clear();
                     self.last_task_state = None;
-                    self.grants.clear();
-                    self.pending_approval = None;
+                    self.reset_grants_standard();
                     self.reset_session_counters();
                 }
                 self.refresh_sessions();
@@ -2417,24 +3278,190 @@ impl HubNeuroApp {
                 self.status_is_error = false;
                 cx.notify();
             }
-            Err(err) => self.set_status(format!("Не удалось удалить чат: {err}"), true, cx),
+            Err(err) => {
+                self.active_modal = None;
+                self.set_status(format!("Не удалось удалить чат: {err}"), true, cx);
+            }
         }
     }
 
-    fn resolve_approval(&mut self, choice: ApprovalChoice, cx: &mut Context<Self>) {
+    fn is_system_impact_approval(&self, approval: &PendingApproval) -> bool {
+        if let Some(kind) = approval.approval_kind {
+            return matches!(kind, hubneuro_core::security::ApprovalKind::SystemOnce(_));
+        }
+        if approval.request.kind != ToolKind::Shell {
+            return false;
+        }
+        if is_system_impact_preview(&approval.request.preview) {
+            return true;
+        }
+        let ws = self.active_workspace.trim();
+        if ws.is_empty() {
+            return false;
+        }
+        let Ok(jail) = WorkspaceJail::new(ws) else {
+            return false;
+        };
+        let spec = hubneuro_core::tools::build_shell_command_spec(&approval.request.target, &jail);
+        matches!(
+            hubneuro_core::security::system_impact::classify(&spec, &jail),
+            hubneuro_core::security::system_impact::Impact::ConfirmOnce(_)
+                | hubneuro_core::security::system_impact::Impact::Unclassified
+                | hubneuro_core::security::system_impact::Impact::Refuse(_)
+        )
+    }
+
+    fn resolve_bound_approval(
+        &mut self,
+        expected_id: hubneuro_core::security::ApprovalId,
+        reply: hubneuro_core::security::ApprovalReply,
+        cx: &mut Context<Self>,
+    ) {
+        if reply.id() != expected_id {
+            return;
+        }
+        let matches_pending = self
+            .pending_approval
+            .as_ref()
+            .is_some_and(|pending| pending.approval_id == Some(expected_id));
+        if !matches_pending {
+            return;
+        }
         let Some(mut approval) = self.pending_approval.take() else {
             return;
         };
-        if let Some(reply) = approval.reply.take() {
-            let _ = reply.send(choice);
+        let Some(PendingReply::Bound {
+            id,
+            kind,
+            reply: tx,
+        }) = approval.reply.take()
+        else {
+            return;
+        };
+        if id != expected_id {
+            let _ = tx.send(hubneuro_core::security::ApprovalReply::Deny(id));
+            return;
         }
-        self.status = Some(match choice {
-            ApprovalChoice::Deny => "Действие отменено.".to_owned(),
-            ApprovalChoice::ApproveOnce | ApprovalChoice::ApproveForSession => {
-                "Выполняю действие…".to_owned()
+        let is_system_once = matches!(kind, hubneuro_core::security::ApprovalKind::SystemOnce(_));
+        let is_session = matches!(reply, hubneuro_core::security::ApprovalReply::Session(_));
+        let is_deny = matches!(reply, hubneuro_core::security::ApprovalReply::Deny(_));
+        let one_shot_session_denied = approval.request.one_shot_only && is_session;
+        let effective = if one_shot_session_denied
+            || ((is_system_once || kind == hubneuro_core::security::ApprovalKind::AcpWrite)
+                && is_session)
+        {
+            hubneuro_core::security::ApprovalReply::Deny(id)
+        } else {
+            reply
+        };
+        let sent_deny = matches!(effective, hubneuro_core::security::ApprovalReply::Deny(_));
+        let _ = tx.send(effective);
+        if one_shot_session_denied {
+            self.status = Some(
+                "Для этой правки доступно только разовое подтверждение. Действие отменено."
+                    .to_owned(),
+            );
+            self.status_is_error = true;
+        } else if is_session && is_system_once {
+            self.status = Some(
+                "Для системной команды разрешение на сессию запрещено. Действие отменено."
+                    .to_owned(),
+            );
+            self.status_is_error = true;
+        } else if sent_deny || is_deny {
+            self.status = Some("Действие отменено.".to_owned());
+            self.status_is_error = false;
+        } else {
+            self.status = Some("Ответ отправлен — ожидаю запуск процесса…".to_owned());
+            self.status_is_error = false;
+        }
+        cx.notify();
+    }
+
+    fn resolve_approval(&mut self, choice: ApprovalChoice, cx: &mut Context<Self>) {
+        if let Some(pending) = self.pending_approval.as_ref()
+            && let Some(bound_id) = pending.approval_id
+        {
+            let one_shot_denied = pending.request.one_shot_only
+                && choice == ApprovalChoice::ApproveForSession;
+            let mapped = if one_shot_denied {
+                hubneuro_core::security::ApprovalReply::Deny(bound_id)
+            } else {
+                match choice {
+                    ApprovalChoice::Deny => {
+                        hubneuro_core::security::ApprovalReply::Deny(bound_id)
+                    }
+                    ApprovalChoice::ApproveOnce => {
+                        hubneuro_core::security::ApprovalReply::Once(bound_id)
+                    }
+                    ApprovalChoice::ApproveForSession => {
+                        hubneuro_core::security::ApprovalReply::Session(bound_id)
+                    }
+                }
+            };
+            self.resolve_bound_approval(bound_id, mapped, cx);
+            if one_shot_denied {
+                self.status = Some(
+                    "Для этой правки доступно только разовое подтверждение. Действие отменено."
+                        .to_owned(),
+                );
+                self.status_is_error = true;
+                cx.notify();
             }
-        });
-        self.status_is_error = false;
+            return;
+        }
+        let Some(mut approval) = self.pending_approval.take() else {
+            return;
+        };
+        let is_system_risk = self.is_system_impact_approval(&approval);
+        let one_shot_session_denied =
+            approval.request.one_shot_only && choice == ApprovalChoice::ApproveForSession;
+        let effective_choice = if one_shot_session_denied
+            || is_system_risk
+            || (approval.tool_name == "acp_write" && choice == ApprovalChoice::ApproveForSession)
+        {
+            ApprovalChoice::Deny
+        } else {
+            choice
+        };
+        if let Some(PendingReply::Legacy(reply)) = approval.reply.take() {
+            let _ = reply.send(effective_choice);
+        } else if let Some(other) = approval.reply.take() {
+            other.send_deny();
+        }
+        if one_shot_session_denied {
+            self.status = Some(
+                "Для этой правки доступно только разовое подтверждение. Действие отменено."
+                    .to_owned(),
+            );
+            self.status_is_error = true;
+        } else if approval.tool_name == "acp_write" && effective_choice == ApprovalChoice::Deny {
+            self.status = Some(
+                "Запись отклонена: файл изменился во время подтверждения или запрос отменён."
+                    .to_owned(),
+            );
+            self.status_is_error = choice == ApprovalChoice::ApproveForSession;
+        } else if is_system_risk && choice == ApprovalChoice::ApproveForSession {
+            self.status = Some(
+                "Для системной или непроверенной команды разрешение на сессию запрещено. Действие отменено."
+                    .to_owned(),
+            );
+            self.status_is_error = true;
+        } else if is_system_risk && choice == ApprovalChoice::ApproveOnce {
+            self.status = Some(
+                "Запуск системной или непроверенной команды отключён до готовности одноразового системного разрешения. Действие отменено."
+                    .to_owned(),
+            );
+            self.status_is_error = false;
+        } else {
+            self.status = Some(match effective_choice {
+                ApprovalChoice::Deny => "Действие отменено.".to_owned(),
+                ApprovalChoice::ApproveOnce | ApprovalChoice::ApproveForSession => {
+                    "Ответ отправлен — ожидаю решение и результат…".to_owned()
+                }
+            });
+            self.status_is_error = false;
+        }
         cx.notify();
     }
 
@@ -2448,7 +3475,7 @@ impl HubNeuroApp {
         if let Some(mut approval) = self.pending_approval.take()
             && let Some(reply) = approval.reply.take()
         {
-            let _ = reply.send(ApprovalChoice::Deny);
+            reply.send_deny();
         }
         self.cancelling = true;
         self.status = Some("Останавливаю…".to_owned());
@@ -2523,6 +3550,113 @@ impl HubNeuroApp {
                 checkpoints,
                 receipts,
             });
+        });
+    }
+
+    fn undo_target(&mut self, target: UndoTarget, force: bool, cx: &mut Context<Self>) {
+        if self.is_busy() {
+            return;
+        }
+        let reply = target.reply().clone();
+        if reply.epoch != self.workspace_epoch || self.active_session_id != Some(reply.session) {
+            self.set_status("Контекст чата изменился — обновите список правок.", true, cx);
+            return;
+        }
+        let workspace = self
+            .session_workspace(reply.session)
+            .filter(|path| !path.trim().is_empty())
+            .unwrap_or_else(|| self.active_workspace.clone());
+        if workspace.trim().is_empty() {
+            self.set_status("Сначала выберите папку проекта.", true, cx);
+            return;
+        }
+        let target_label = match &target {
+            UndoTarget::One(_, cp_id) => {
+                self.undoing_checkpoint = Some(*cp_id);
+                "Откатываю правки шага…"
+            }
+            UndoTarget::Group(_, cs_id, _) => {
+                self.undoing_change_set = Some(cs_id.clone());
+                "Откатываю весь шаг…"
+            }
+        };
+        self.status = Some(target_label.to_owned());
+        self.status_is_error = false;
+        cx.notify();
+
+        let tx = self.event_tx.clone();
+        let target_clone = target;
+        std::thread::spawn(move || {
+            let storage = match Storage::open_default() {
+                Ok(storage) => storage,
+                Err(err) => {
+                    let msg = format!("Не удалось открыть историю: {err}");
+                    match target_clone {
+                        UndoTarget::One(r, checkpoint_id) => {
+                            let _ = tx.send(BackendEvent::UndoFinished {
+                                session_id: r.session,
+                                checkpoint_id,
+                                result: Err(UndoFailure::Message(msg)),
+                                checkpoints: Ok(Vec::new()),
+                                receipts: Ok(Vec::new()),
+                            });
+                        }
+                        UndoTarget::Group(r, change_set_id, _) => {
+                            let _ = tx.send(BackendEvent::ChangeSetUndoFinished {
+                                session_id: r.session,
+                                change_set_id,
+                                result: Err(UndoFailure::Message(msg)),
+                                checkpoints: Ok(Vec::new()),
+                                receipts: Ok(Vec::new()),
+                            });
+                        }
+                    }
+                    return;
+                }
+            };
+            let result = match WorkspaceJail::new(&workspace) {
+                Ok(jail) => CheckpointManager::undo_target_checked(
+                    &storage,
+                    &jail,
+                    &target_clone,
+                    force,
+                )
+                .map_err(|err| match err {
+                    UndoGuardError::Conflict { rel_path, reason } => {
+                        UndoFailure::Conflict(UndoConflict { rel_path, reason })
+                    }
+                    other => UndoFailure::Message(other.to_string()),
+                }),
+                Err(err) => Err(UndoFailure::Message(format!(
+                    "Папка проекта недоступна: {err}"
+                ))),
+            };
+            let session_id = target_clone.reply().session;
+            let checkpoints = storage
+                .list_checkpoints(session_id)
+                .map_err(|err| err.to_string());
+            let receipts = CheckpointManager::list_receipts(&storage, session_id)
+                .map_err(|err| err.to_string());
+            match target_clone {
+                UndoTarget::One(_, checkpoint_id) => {
+                    let _ = tx.send(BackendEvent::UndoFinished {
+                        session_id,
+                        checkpoint_id,
+                        result,
+                        checkpoints,
+                        receipts,
+                    });
+                }
+                UndoTarget::Group(_, change_set_id, _) => {
+                    let _ = tx.send(BackendEvent::ChangeSetUndoFinished {
+                        session_id,
+                        change_set_id,
+                        result,
+                        checkpoints,
+                        receipts,
+                    });
+                }
+            }
         });
     }
 
@@ -2704,7 +3838,7 @@ impl HubNeuroApp {
             self.undo_conflicts.clear();
             self.undo_conflict_change_sets.clear();
             self.expanded_diff_keys.clear();
-            self.grants.clear();
+            self.reset_grants_standard();
             if has_workspace {
                 self.collapsed_projects.remove(&normalize_project_key(&workspace));
             }
@@ -2714,6 +3848,73 @@ impl HubNeuroApp {
         let budget = self.token_budget;
         let low_budget = matches!(budget, TokenBudget::Economy);
         let profile = select_profile(mode, &prompt, has_workspace, low_budget);
+        let mut disabled_skill_ids = self.config.disabled_skill_ids.clone();
+        disabled_skill_ids.extend(self.next_build_disabled_skills.iter().cloned());
+        if let Some(session_disabled) = self.session_disabled_skills.get(&session_id) {
+            disabled_skill_ids.extend(session_disabled.iter().cloned());
+        }
+        if let Some(forced_id) = self
+            .pending_skill_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            if external_manifest.is_some() {
+                let omitted = Omitted {
+                    id: forced_id.to_owned(),
+                    reason: Skip::UnsupportedRuntime,
+                };
+                self.last_skills_applied.clear();
+                self.last_skills_skipped = vec![omitted.clone()];
+                self.status = Some(format!("Навык пропущен ({})", omitted.reason.label_ru()));
+                self.status_is_error = true;
+                cx.notify();
+                return;
+            }
+            let skill_mode = match profile {
+                Profile::Code => SkillMode::Code,
+                Profile::Eco => SkillMode::Eco,
+                Profile::Web => SkillMode::Web,
+            };
+            let check = bundled_loaded_skills()
+                .map_err(|_| Omitted {
+                    id: "bundle".to_owned(),
+                    reason: Skip::InvalidBundle,
+                })
+                .and_then(|loaded| {
+                    let pool: Vec<Candidate<'_>> = loaded
+                        .iter()
+                        .map(|item| Candidate {
+                            key: SkillKey {
+                                source: SkillSource::Builtin,
+                                scope: Scope::Bundle,
+                                id: item.skill.id.clone(),
+                                sha256: item.content_sha256.clone(),
+                            },
+                            skill: &item.skill,
+                            approved: true,
+                        })
+                        .collect();
+                    resolve_skills(
+                        &pool,
+                        ResolveInput {
+                            mode: skill_mode,
+                            intent: &prompt,
+                            pick: &Pick::Id(forced_id.to_owned()),
+                            disabled_skill_ids: &disabled_skill_ids,
+                            allow_second: false,
+                        },
+                    )
+                });
+            if let Err(omitted) = check {
+                self.last_skills_applied.clear();
+                self.last_skills_skipped = vec![omitted.clone()];
+                self.status = Some(format!("Навык пропущен ({})", omitted.reason.label_ru()));
+                self.status_is_error = true;
+                cx.notify();
+                return;
+            }
+        }
         let cancellation = Cancellation::new();
 
         self.messages.push(UiMessage::user(prompt.clone()));
@@ -2726,6 +3927,10 @@ impl HubNeuroApp {
         self.last_budget_limit = budget.max_turn_tokens();
         self.last_task_state = None;
         let forced_skill_id = self.pending_skill_id.take();
+        // Consume one-shot "next build only" skill exclusions only after preflight checks pass.
+        self.next_build_disabled_skills.clear();
+        self.last_skills_applied.clear();
+        self.last_skills_skipped.clear();
         self.live_steps.clear();
         self.live_plan.clear();
         self.economy_notice = None;
@@ -2737,6 +3942,7 @@ impl HubNeuroApp {
         self.cancellation = Some(cancellation.clone());
         self.retry_until = None;
         self.error_banner = None;
+        self.last_submitted_prompt = Some((prompt.clone(), force_write_tools));
         self.status = Some(match &external_manifest {
             Some(manifest) => format!("Внешний движок «{}» отвечает…", manifest.display_name),
             None => format!(
@@ -2748,6 +3954,8 @@ impl HubNeuroApp {
         self.status_is_error = false;
         self.active_view = ActiveView::Chat;
 
+        let mut turn_grants = self.grants.clone();
+        turn_grants.attach_live_guard(self.live_grants.guard());
         let turn = WorkerTurn {
             config: self.config.clone(),
             session_id,
@@ -2759,11 +3967,14 @@ impl HubNeuroApp {
             quota: self.quota.clone(),
             is_hubneuro,
             model,
-            grants: self.grants.clone(),
+            grants: turn_grants,
+            grants_epoch: self.grants_epoch,
             force_write_tools: force_write_tools && has_workspace,
             forced_skill_id,
+            disabled_skill_ids,
             external_manifest,
             cancellation,
+            diag: self.diagnostics.core_handle(),
             sender: self.event_tx.clone(),
         };
         std::thread::spawn(move || run_agent_turn_worker(turn));
@@ -2875,10 +4086,15 @@ impl HubNeuroApp {
                         self.config = config;
                         self.config_generation = self.config_generation.wrapping_add(1);
                         self.quota = LiveQuotaSnapshot::default();
+                        self.usage_windows = UsageWindowSummary::default();
+                        self.workspace_epoch = self.workspace_epoch.wrapping_add(1);
+                        self.pending_skill_id = None;
+                        self.reset_grants_standard();
                         self.last_endpoint_origin =
                             canonical_endpoint_origin(&self.config.api_base_url).ok();
                         self.allow_plaintext_fallback = false;
                         self.fallback_consent_required = None;
+                        self.fallback_challenge = None;
                         self.onboarded = true;
                         self.active_view = ActiveView::Chat;
                         if let Err(err) = saved {
@@ -2904,6 +4120,15 @@ impl HubNeuroApp {
                     }
                     Err(SecretError::FallbackConsentRequired(message)) => {
                         self.allow_plaintext_fallback = false;
+                        self.fallback_request_seq = self.fallback_request_seq.wrapping_add(1);
+                        let origin = canonical_endpoint_origin(&config.api_base_url)
+                            .unwrap_or_else(|_| config.api_base_url.clone());
+                        self.fallback_challenge = Some(FallbackChallenge {
+                            origin,
+                            edit_epoch: self.fallback_edit_epoch,
+                            request: self.fallback_request_seq,
+                            checked: false,
+                        });
                         self.fallback_consent_required = Some(message);
                         self.status = None;
                         self.status_is_error = false;
@@ -2911,6 +4136,7 @@ impl HubNeuroApp {
                     Err(err) => {
                         self.allow_plaintext_fallback = false;
                         self.fallback_consent_required = None;
+                        self.fallback_challenge = None;
                         self.status = Some(format!(
                             "Ключ проверен, но не удалось сохранить его в хранилище: {err}"
                         ));
@@ -3025,31 +4251,67 @@ impl HubNeuroApp {
                 self.chat_scroll.scroll_to_bottom();
             }
             BackendEvent::Usage(usage) => {
-                let delta = if usage.total_tokens > 0 {
-                    usage.total_tokens
-                } else {
-                    usage.prompt_tokens.saturating_add(usage.completion_tokens)
-                };
-                self.turn_tokens_used = self.turn_tokens_used.saturating_add(delta);
-                self.session_tokens_used = self.session_tokens_used.saturating_add(delta);
-                let est_cost = self
-                    .quota
-                    .model_meta(&self.active_turn_model)
-                    .and_then(|meta| meta.pricing.as_ref())
-                    .map(|pricing| estimate_cost_micro_usd(usage, pricing))
-                    .unwrap_or(0);
-                if let Some(storage) = self.storage.as_ref() {
-                    let _ = storage.record_usage_event(
-                        self.active_session_id,
-                        &self.active_turn_model,
-                        usage.prompt_tokens,
-                        usage.completion_tokens,
-                        usage.cached_tokens,
-                        delta,
-                        est_cost,
-                    );
+                // Legacy projection only (external runtimes without versioned receipts).
+                // SQLite persistence lives strictly in core (`TurnAccounting::persist_receipt_once`).
+                if self.session_receipts.is_empty() {
+                    let delta = if usage.total_tokens > 0 {
+                        usage.total_tokens
+                    } else {
+                        usage.prompt_tokens.saturating_add(usage.completion_tokens)
+                    };
+                    self.turn_tokens_used = self.turn_tokens_used.saturating_add(delta);
+                    self.session_tokens_used = self.session_tokens_used.saturating_add(delta);
                 }
-                self.refresh_usage_windows();
+            }
+            BackendEvent::UsageReceipt(receipt) => {
+                let key = (
+                    receipt.id.root_turn,
+                    receipt.id.request_seq,
+                    receipt.id.adapter_leg,
+                );
+                let accept = !matches!(
+                    self.session_receipts.get(&key),
+                    Some(existing) if existing.revision > receipt.revision
+                );
+                if accept {
+                    self.session_receipts.insert(key, std::sync::Arc::clone(&receipt));
+                    let (summary, _cache) = hubneuro_core::summarize(
+                        self.session_receipts.values().map(std::sync::Arc::as_ref),
+                        false,
+                    );
+                    self.session_tokens_used =
+                        u32::try_from(summary.total_tokens).unwrap_or(u32::MAX);
+                    if receipt.phase == hubneuro_core::ChargePhase::Settled {
+                        let now_u64 = now_unix_secs().max(0) as u64;
+                        let fallback_unit = if is_hubneuro_default_endpoint(&self.config.api_base_url) {
+                            hubneuro_core::usage_view::SpendUnit::Credits
+                        } else {
+                            hubneuro_core::usage_view::SpendUnit::Usd
+                        };
+                        let (unit, amount) = match (receipt.usd, receipt.credits) {
+                            (
+                                hubneuro_core::Actual::Measured(v)
+                                | hubneuro_core::Actual::Estimated(v),
+                                _,
+                            ) => (hubneuro_core::usage_view::SpendUnit::Usd, Some(v.0)),
+                            (
+                                _,
+                                hubneuro_core::Actual::Measured(v)
+                                | hubneuro_core::Actual::Estimated(v),
+                            ) => (hubneuro_core::usage_view::SpendUnit::Credits, Some(v.0)),
+                            _ => (fallback_unit, None),
+                        };
+                        self.session_spend_samples.retain(|s| s.charge != receipt.id);
+                        self.session_spend_samples.push(hubneuro_core::usage_view::SpendSample {
+                            charge: receipt.id,
+                            at_secs: now_u64,
+                            amount,
+                            unit,
+                            final_sample: receipt.sample.final_sample,
+                        });
+                    }
+                    self.refresh_usage_windows();
+                }
             }
             BackendEvent::ToolActivity {
                 step_id,
@@ -3084,6 +4346,51 @@ impl HubNeuroApp {
             BackendEvent::ToolDenied(reason) => {
                 self.status = Some(format!("Действие отклонено: {reason}"));
                 self.status_is_error = true;
+            }
+            BackendEvent::WriteUnconfirmed {
+                checkpoint_id,
+                change_set_id,
+            } => {
+                tracing::warn!(
+                    checkpoint_id,
+                    %change_set_id,
+                    "ACP write checkpoint unconfirmed after rename"
+                );
+                self.status = Some(format!(
+                    "Запись файла могла выполниться, но контрольная точка отката не подтверждена (checkpoint #{checkpoint_id}). Проверьте файл вручную; авто-откат и повторные записи заблокированы."
+                ));
+                self.status_is_error = true;
+            }
+            BackendEvent::SkillsApplied {
+                items,
+                skipped,
+                total_chars,
+            } => {
+                tracing::debug!(
+                    applied = items.len(),
+                    skipped = skipped.len(),
+                    total_chars,
+                    "skills resolved for turn"
+                );
+                self.last_skills_applied = items.into_iter().map(|item| item.key.id).collect();
+                self.last_skills_skipped = skipped;
+            }
+            BackendEvent::Waiting { step, elapsed_secs } => {
+                tracing::debug!(step, elapsed_secs, "waiting for gateway stream progress");
+                if self.streaming && !self.cancelling {
+                    self.status = Some("Ответ задерживается. Можно остановить.".to_owned());
+                    self.status_is_error = false;
+                }
+            }
+            BackendEvent::ProgressResumed { step } => {
+                tracing::debug!(step, "gateway stream progress resumed");
+                if self.streaming
+                    && !self.cancelling
+                    && self.status.as_deref() == Some("Ответ задерживается. Можно остановить.")
+                {
+                    self.status = Some("Отвечаю…".to_owned());
+                    self.status_is_error = false;
+                }
             }
             BackendEvent::PlanUpdated(entries) => {
                 self.live_plan = entries;
@@ -3151,8 +4458,11 @@ impl HubNeuroApp {
                     let _ = reply.send(ApprovalChoice::Deny);
                     return;
                 }
-                let parsed_diff =
+                let mut parsed_diff =
                     parse_patch_preview(request.diff.as_ref(), &request.preview, &request.target);
+                if tool_name == "system_snapshot" {
+                    parsed_diff.fallback_text = None;
+                }
                 if parsed_diff.should_auto_expand() {
                     self.expanded_diff_keys.insert(call_id.clone());
                 } else {
@@ -3163,14 +4473,74 @@ impl HubNeuroApp {
                     tool_name,
                     request,
                     parsed_diff,
-                    reply: Some(reply),
+                    approval_id: None,
+                    approval_kind: None,
+                    reply: Some(PendingReply::Legacy(reply)),
                 });
                 self.status = Some("Нужно подтвердить действие.".to_owned());
                 self.status_is_error = false;
             }
+            BackendEvent::ApprovalPrompt {
+                call_id,
+                tool_name,
+                view,
+                diff,
+                reply,
+            } => {
+                if !self.streaming || self.cancelling {
+                    let _ = reply.send(hubneuro_core::security::ApprovalReply::Deny(view.id));
+                    return;
+                }
+                let parsed_diff =
+                    parse_patch_preview(diff.as_ref(), &view.safe_preview, &view.safe_label);
+                if parsed_diff.should_auto_expand() {
+                    self.expanded_diff_keys.insert(call_id.clone());
+                } else {
+                    self.expanded_diff_keys.remove(&call_id);
+                }
+                let request_kind = match view.kind {
+                    hubneuro_core::security::ApprovalKind::Workspace
+                    | hubneuro_core::security::ApprovalKind::SystemOnce(_) => ToolKind::Shell,
+                    hubneuro_core::security::ApprovalKind::AcpWrite => ToolKind::Write,
+                };
+                let safe_request = ApprovalRequest {
+                    tool: "run_command",
+                    kind: request_kind,
+                    target: view.safe_label.clone(),
+                    preview: view.safe_preview.clone(),
+                    diff,
+                    one_shot_only: matches!(
+                        view.kind,
+                        hubneuro_core::security::ApprovalKind::SystemOnce(_)
+                            | hubneuro_core::security::ApprovalKind::AcpWrite
+                    ),
+                };
+                self.pending_approval = Some(PendingApproval {
+                    call_id,
+                    tool_name,
+                    request: safe_request,
+                    parsed_diff,
+                    approval_id: Some(view.id),
+                    approval_kind: Some(view.kind),
+                    reply: Some(PendingReply::Bound {
+                        id: view.id,
+                        kind: view.kind,
+                        reply,
+                    }),
+                });
+                self.status = Some("Нужно подтвердить действие.".to_owned());
+                self.status_is_error = false;
+            }
+            BackendEvent::ProcessStarted => {
+                if self.streaming && !self.cancelling {
+                    self.status = Some("Процесс запущен…".to_owned());
+                    self.status_is_error = false;
+                }
+            }
             BackendEvent::TurnFinished {
                 session_id,
                 grants,
+                grants_epoch,
                 outcome,
             } => {
                 self.streaming = false;
@@ -3179,8 +4549,15 @@ impl HubNeuroApp {
                 self.pending_approval = None;
                 self.expanded_diff_keys.clear();
                 self.turn_started_at = None;
-                if self.active_session_id == Some(session_id) {
-                    self.grants = grants;
+                if should_accept_turn_grants(
+                    self.active_session_id,
+                    session_id,
+                    self.grants_epoch,
+                    grants_epoch,
+                ) {
+                    let mut accepted = grants;
+                    accepted.detach_live_guard();
+                    self.grants = accepted;
                 }
                 match outcome {
                     TurnOutcome::Done {
@@ -3393,6 +4770,7 @@ impl HubNeuroApp {
                 }
             }
             BackendEvent::MediaStateLoaded {
+                op_key,
                 media_root,
                 quota,
                 ffmpeg,
@@ -3400,28 +4778,77 @@ impl HubNeuroApp {
                 recent_speech,
                 projects,
                 active_project,
+                media_profiles,
+                image_endpoint_status,
+                speech_endpoint_status,
                 error,
             } => {
+                let active_pid = self.studio.active_project.as_ref().map(|b| b.project.id);
+                if !op_key_is_current(&op_key, self.studio.studio_epoch, None, active_pid) {
+                    return;
+                }
                 if media_root.is_some() {
                     self.studio.media_root = media_root;
                 }
-                if let Some(q) = quota {
-                    self.studio.apply_quota(q, now_unix_secs());
+                self.studio.media_profiles = media_profiles;
+                self.studio.image_endpoint_status = Some(*image_endpoint_status);
+                self.studio.speech_endpoint_status = Some(*speech_endpoint_status);
+                match quota {
+                    Some(q) => self.studio.apply_quota(q, now_unix_secs()),
+                    None => {
+                        self.studio.quota = None;
+                        self.studio.quota_view = QuotaView::Unknown;
+                    }
                 }
                 self.studio.ffmpeg_info = ffmpeg;
                 self.studio.recent_images = recent_images;
                 self.studio.recent_speech = recent_speech;
                 self.studio.projects = projects;
-                if active_project.is_some() {
-                    self.studio.active_project = active_project;
+                if let Some(pid) = active_pid {
+                    // Never fall back to projects.first() when the active project disappears.
+                    if let Some(bundle) = active_project {
+                        let scene_idx = self
+                            .studio
+                            .editing_scene_idx
+                            .min(bundle.scenes.len().saturating_sub(1));
+                        if let Some(scene) = bundle.scenes.get(scene_idx) {
+                            self.studio.editor =
+                                Editor::Saved(SceneRev::from_bundle(&bundle.project, scene));
+                        }
+                        self.studio.active_project = Some(bundle);
+                    } else if !self.studio.projects.iter().any(|p| p.id == pid) {
+                        self.studio.active_project = None;
+                        self.studio.editor = Editor::Draft { id: 1, scene: 1 };
+                        self.studio.editing_scene_idx = 0;
+                        self.studio.last_export_dir = None;
+                        self.studio.last_render_path = None;
+                    }
                 }
                 if let Some(err) = error {
                     self.studio.status = Some(err);
                     self.studio.status_is_error = true;
                 }
             }
-            BackendEvent::MediaPromptImproved { result } => {
+            BackendEvent::MediaPromptImproved { op_key, result } => {
+                let active_pid = self.studio.active_project.as_ref().map(|b| b.project.id);
+                let expected_seq = self
+                    .studio
+                    .active_op
+                    .as_ref()
+                    .filter(|op| op.work == Work::Improve)
+                    .map(|op| op.seq);
+                if !op_key_is_current(&op_key, self.studio.studio_epoch, expected_seq, active_pid) {
+                    return;
+                }
                 self.studio.improving_prompt = false;
+                if self
+                    .studio
+                    .active_op
+                    .as_ref()
+                    .is_some_and(|op| op.seq == op_key.seq)
+                {
+                    self.studio.active_op = None;
+                }
                 match result {
                     Ok(text) => {
                         let model = self.studio_improve_model.trim();
@@ -3433,7 +4860,6 @@ impl HubNeuroApp {
                             )
                         });
                         self.studio.status_is_error = false;
-                        // Applied cleanly via pending value handled by `pending_improved_prompt`
                         self.pending_studio_prompt = Some(text);
                     }
                     Err(err) => {
@@ -3443,6 +4869,7 @@ impl HubNeuroApp {
                 }
             }
             BackendEvent::MediaTaskDone {
+                op_key,
                 status,
                 quota,
                 recent_images,
@@ -3451,8 +4878,16 @@ impl HubNeuroApp {
                 active_project,
                 export_dir,
                 render_path,
+                offer_draft_export,
             } => {
+                let active_pid = self.studio.active_project.as_ref().map(|b| b.project.id);
+                let expected_seq = self.studio.active_op.as_ref().map(|op| op.seq);
+                if !op_key_is_current(&op_key, self.studio.studio_epoch, expected_seq, active_pid) {
+                    return;
+                }
                 self.studio.busy = false;
+                self.studio.active_op = None;
+                self.studio.incomplete_export_offered = offer_draft_export;
                 if let Some(q) = quota {
                     self.studio.apply_quota(q, now_unix_secs());
                 }
@@ -3466,6 +4901,17 @@ impl HubNeuroApp {
                     self.studio.projects = list;
                 }
                 if let Some(bundle) = active_project {
+                    let scene_idx = self
+                        .studio
+                        .editing_scene_idx
+                        .min(bundle.scenes.len().saturating_sub(1));
+                    self.studio.editing_scene_idx = scene_idx;
+                    if let Some(scene) = bundle.scenes.get(scene_idx) {
+                        self.studio.editor =
+                            Editor::Saved(SceneRev::from_bundle(&bundle.project, scene));
+                        self.studio.selected_voice = scene.voice;
+                    }
+                    self.studio.dirty_scene = false;
                     self.studio.active_project = Some(bundle);
                 }
                 if export_dir.is_some() {
@@ -3498,8 +4944,37 @@ impl HubNeuroApp {
                     failed,
                 ));
             }
-            BackendEvent::SupportDiagnosticsReady(_) => {
-                self.copy_diagnostics_busy = false;
+            BackendEvent::NetworkProbeFinished(checks) => {
+                self.advanced.network_probe_running = false;
+                self.network_probe_cancel = None;
+                let failed = checks
+                    .iter()
+                    .any(|c| c.status == hubneuro_core::CheckStatus::Fail);
+                self.advanced.network_probe_checks = checks;
+                self.advanced.status = Some((
+                    if failed {
+                        "Проверка соединения завершена: обнаружена проблема.".to_owned()
+                    } else {
+                        "Проверка соединения завершена.".to_owned()
+                    },
+                    failed,
+                ));
+            }
+            BackendEvent::UpdateCheckFinished { result, cache } => {
+                if merge_update_check_cache(&mut self.update_check_cache, &result, cache) {
+                    save_update_check_cache(&self.update_check_cache);
+                }
+                match result {
+                    UpdateCheckResult::Available(available) => {
+                        if !self.update_check_cache.is_dismissed(&available.version) {
+                            self.update_available = Some(available);
+                        }
+                    }
+                    UpdateCheckResult::UpToDate => {
+                        self.update_available = None;
+                    }
+                    _ => {}
+                }
             }
             BackendEvent::SetupPlanFinished {
                 report,
@@ -3632,6 +5107,9 @@ impl HubNeuroApp {
                 move |_, _, cx| {
                     if let Some(view) = view.upgrade() {
                         view.update(cx, |this, cx| {
+                            this.allow_plaintext_fallback = false;
+                            this.fallback_consent_required = None;
+                            this.fallback_challenge = None;
                             this.active_view = ActiveView::Studio;
                             this.refresh_media_state(cx);
                             cx.notify();
@@ -3652,6 +5130,9 @@ impl HubNeuroApp {
                 move |_, _, cx| {
                     if let Some(view) = view.upgrade() {
                         view.update(cx, |this, cx| {
+                            this.allow_plaintext_fallback = false;
+                            this.fallback_consent_required = None;
+                            this.fallback_challenge = None;
                             this.active_view = ActiveView::Skills;
                             cx.notify();
                         });
@@ -3671,6 +5152,9 @@ impl HubNeuroApp {
                 move |_, _, cx| {
                     if let Some(view) = view.upgrade() {
                         view.update(cx, |this, cx| {
+                            this.allow_plaintext_fallback = false;
+                            this.fallback_consent_required = None;
+                            this.fallback_challenge = None;
                             this.memory_confirm_clear = false;
                             this.refresh_memory_entries();
                             this.active_view = ActiveView::Memory;
@@ -3694,6 +5178,9 @@ impl HubNeuroApp {
                 move |_, _, cx| {
                     if let Some(view) = view.upgrade() {
                         view.update(cx, |this, cx| {
+                            this.allow_plaintext_fallback = false;
+                            this.fallback_consent_required = None;
+                            this.fallback_challenge = None;
                             this.refresh_sessions();
                             this.active_view = ActiveView::Usage;
                             cx.notify();
@@ -3897,6 +5384,8 @@ impl HubNeuroApp {
                     } else {
                         for session in group.sessions {
                             let session_id = session.id;
+                            let session_title_for_modal = session.title.clone();
+                            let modal_epoch = self.workspace_epoch;
                             let is_active = self.active_session_id == Some(session_id)
                                 && self.active_view == ActiveView::Chat;
                             let open_view = view.clone();
@@ -3966,7 +5455,14 @@ impl HubNeuroApp {
                                         .on_click(move |_, _, cx| {
                                             if let Some(view) = delete_view.upgrade() {
                                                 view.update(cx, |this, cx| {
-                                                    this.delete_session(session_id, cx);
+                                                    if !this.is_busy() {
+                                                        this.active_modal = Some(AppModal::Delete {
+                                                            session_id,
+                                                            title: session_title_for_modal.clone(),
+                                                            epoch: modal_epoch,
+                                                        });
+                                                        cx.notify();
+                                                    }
                                                 });
                                             }
                                         })
@@ -4138,6 +5634,205 @@ impl HubNeuroApp {
             )
     }
 
+    fn render_trust_control(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = cx.entity().downgrade();
+        let level = self.grants.trust_level();
+        let active_grants = self.grants.describe_active_grants_ru();
+        let (dot_color, bg_color, border_color, text_color) = match level {
+            TrustLevel::Standard => (
+                theme::text_dim(),
+                theme::bg_surface(),
+                theme::border_subtle(),
+                theme::text_muted(),
+            ),
+            TrustLevel::WorkspaceAuto => (
+                theme::accent(),
+                theme::accent_soft(),
+                theme::accent_border(),
+                theme::text_primary(),
+            ),
+            TrustLevel::ExtendedPc => (
+                theme::warning(),
+                theme::warning_soft(),
+                theme::warning(),
+                theme::text_primary(),
+            ),
+        };
+        Popover::new("topbar-trust-popover")
+            .anchor(Anchor::TopRight)
+            .offset(px(8.))
+            .overlay_closable(true)
+            .trigger(PopoverChip::new(
+                "topbar-trust-trigger",
+                h_flex()
+                    .px(px(10.))
+                    .py(px(5.))
+                    .rounded(px(999.))
+                    .bg(bg_color)
+                    .border_1()
+                    .border_color(border_color)
+                    .items_center()
+                    .gap(px(6.))
+                    .child(div().w(px(6.)).h(px(6.)).rounded(px(999.)).bg(dot_color))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_medium()
+                            .text_color(text_color)
+                            .child(SharedString::from(format!(
+                                "Права доступа: {}",
+                                level.label_ru()
+                            ))),
+                    )
+                    .child(
+                        Icon::new(IconName::ChevronDown)
+                            .size(px(11.))
+                            .text_color(text_color),
+                    ),
+            ))
+            .content(move |_, _window, cx| {
+                let dismiss = cx.entity().downgrade();
+                let mut panel = v_flex()
+                    .w(px(360.))
+                    .p(px(14.))
+                    .gap(px(10.))
+                    .rounded(px(14.))
+                    .bg(theme::bg_popover())
+                    .border_1()
+                    .border_color(theme::border_subtle())
+                    .child(
+                        v_flex()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .text_color(theme::text_primary())
+                                    .child("Права доступа"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_muted())
+                                    .child("Действуют только в текущей сессии. Уровень нельзя повысить из ответа модели."),
+                            ),
+                    );
+                for option in [
+                    TrustLevel::Standard,
+                    TrustLevel::WorkspaceAuto,
+                    TrustLevel::ExtendedPc,
+                ] {
+                    let selected = option == level;
+                    let option_view = view.clone();
+                    let option_dismiss = dismiss.clone();
+                    panel = panel.child(
+                        div()
+                            .id(SharedString::from(format!("trust-option-{}", option.label_ru())))
+                            .w_full()
+                            .p(px(9.))
+                            .rounded(px(9.))
+                            .border_1()
+                            .border_color(if selected {
+                                theme::accent_border()
+                            } else {
+                                theme::border_subtle()
+                            })
+                            .when(selected, |s| s.bg(theme::accent_soft()))
+                            .when(!selected, |s| s.hover(|h| h.bg(theme::bg_hover())))
+                            .cursor_pointer()
+                            .on_click(move |_, window, cx| {
+                                if let Some(view) = option_view.upgrade() {
+                                    view.update(cx, |this, cx| this.set_trust_level(option, cx));
+                                }
+                                let _ = option_dismiss.update(cx, |s, cx| s.dismiss(window, cx));
+                            })
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .min_w_0()
+                                    .gap(px(2.))
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_semibold()
+                                                    .text_color(theme::text_primary())
+                                                    .child(option.label_ru()),
+                                            )
+                                            .when(selected, |row| {
+                                                row.child(
+                                                    Icon::new(IconName::Check)
+                                                        .size(px(12.))
+                                                        .text_color(theme::accent()),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::text_muted())
+                                            .child(option.description_ru()),
+                                    ),
+                            ),
+                    );
+                }
+                panel = panel.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::warning())
+                        .child("Расширенный доступ сбрасывается после перезапуска и не снимает запрет на секреты, системные изменения и необратимое удаление."),
+                );
+                panel = panel.child(
+                    v_flex()
+                        .w_full()
+                        .p(px(9.))
+                        .gap(px(4.))
+                        .rounded(px(9.))
+                        .bg(theme::bg_surface())
+                        .border_1()
+                        .border_color(theme::border_subtle())
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(theme::text_primary())
+                                .child("Активные разрешения"),
+                        )
+                        .when(active_grants.is_empty(), |box_el| {
+                            box_el.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_muted())
+                                    .child("Дополнительных разрешений нет"),
+                            )
+                        })
+                        .children(active_grants.iter().map(|line| {
+                            div()
+                                .text_xs()
+                                .text_color(theme::text_muted())
+                                .child(SharedString::from(line.clone()))
+                        })),
+                );
+                let revoke_view = view.clone();
+                let revoke_dismiss = dismiss.clone();
+                panel = panel.child(
+                    Button::new("trust-revoke-all")
+                        .outline()
+                        .label("Отозвать все разрешения")
+                        .on_click(move |_, window, cx| {
+                            if let Some(view) = revoke_view.upgrade() {
+                                view.update(cx, |this, cx| this.revoke_all_permissions(cx));
+                            }
+                            let _ = revoke_dismiss.update(cx, |s, cx| s.dismiss(window, cx));
+                        }),
+                );
+                panel
+            })
+    }
+
     fn render_chat_view(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let view = cx.entity().downgrade();
         let has_workspace = !self.active_workspace.trim().is_empty();
@@ -4244,6 +5939,7 @@ impl HubNeuroApp {
                 )
             });
 
+        let trust_control = self.render_trust_control(cx);
         let top_bar = h_flex()
             .w_full()
             .h(px(52.))
@@ -4293,7 +5989,13 @@ impl HubNeuroApp {
                             )
                     }),
             )
-            .child(top_quota_popover);
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(trust_control)
+                    .child(top_quota_popover),
+            );
 
         // Scrollable chat area (empty state or message feed + next-step chips + approvals + undo).
         let mut feed_inner = v_flex()
@@ -4725,38 +6427,28 @@ impl HubNeuroApp {
                 && last.role == "assistant"
                 && !last.content.trim().is_empty()
             {
-                let latest_unreverted = self
-                    .checkpoints
-                    .iter()
-                    .filter(|cp| !cp.undone)
-                    .max_by_key(|cp| cp.id);
-                let latest_unreverted_id = latest_unreverted.map(|cp| cp.id);
-                let active_multi_cs = latest_unreverted
-                    .and_then(|cp| cp.change_set_id.as_deref())
-                    .and_then(|cs_id| {
-                        let count = self
-                            .receipts
-                            .iter()
-                            .filter(|r| !r.undone && r.change_set_id.as_deref() == Some(cs_id))
-                            .count();
-                        (count >= 2).then(|| (cs_id.to_owned(), count))
-                    });
-                let active_cs_id = active_multi_cs
+                let is_paused = self
+                    .last_task_state
                     .as_ref()
-                    .map(|(id, _)| id.as_str())
-                    .or_else(|| {
-                        self.last_task_state
-                            .as_ref()
-                            .filter(|s| s.phase == TaskPhase::Paused)
-                            .and_then(|s| s.change_set_id.as_deref())
-                    });
-                let active_cs_count = active_multi_cs.as_ref().map_or(0, |(_, count)| *count);
-                let has_unreverted = latest_unreverted.is_some();
+                    .is_some_and(|s| s.phase == TaskPhase::Paused);
+                let undo_target = if !is_paused
+                    && let Some(session_id) = self.active_session_id
+                    && let Some(message_id) = last.db_id
+                    && !self.active_workspace.trim().is_empty()
+                {
+                    let reply = ReplyRef {
+                        session: session_id,
+                        message: message_id,
+                        workspace: PathBuf::from(&self.active_workspace),
+                        epoch: self.workspace_epoch,
+                    };
+                    suggested_undo(reply, &self.receipts)
+                } else {
+                    None
+                };
                 let actions = suggest_next_actions_v2(
                     &last.content,
-                    has_unreverted,
-                    active_cs_id,
-                    active_cs_count,
+                    undo_target,
                     self.last_budget_reached,
                     self.token_budget.next_larger().is_some(),
                 );
@@ -4847,13 +6539,8 @@ impl HubNeuroApp {
                                                         cx,
                                                     );
                                                 }
-                                                NextActionKind::UndoLastCheckpoint => {
-                                                    if let Some(cp_id) = latest_unreverted_id {
-                                                        this.undo_checkpoint(cp_id, false, cx);
-                                                    }
-                                                }
-                                                NextActionKind::UndoChangeSet(cs_id) => {
-                                                    this.undo_change_set(cs_id, false, cx);
+                                                NextActionKind::Undo(target) => {
+                                                    this.undo_target(target, false, cx);
                                                 }
                                             }
                                         });
@@ -5264,23 +6951,17 @@ impl HubNeuroApp {
                 list
             });
 
-        // Animated circular ring: shows task budget % when capped, else 5h rolling quota %.
-        let (ring_pct, ring_label) = if let Some(limit) = self.token_budget.max_turn_tokens() {
-            let pct = ((self.turn_tokens_used as f32 / limit as f32) * 100.0).clamp(0.0, 100.0);
-            let label = format!(
-                "{} / {}",
-                format_compact_tokens(self.turn_tokens_used),
-                format_compact_tokens(limit)
-            );
-            (pct, Some(label))
-        } else if let Some(five_pct) = quota_summary.five_hour_used_pct {
-            (five_pct, Some(format!("{}%", five_pct.round() as u32)))
-        } else if self.session_tokens_used > 0 {
-            (18.0, Some(format_compact_tokens(self.session_tokens_used)))
-        } else {
-            (0.0, None)
-        };
-        let ring_color = quota_level_color(ring_pct);
+        // Truthful unified meter: ProgressCircle ONLY for bounded Task/Window limits.
+        let meter = compute_meter(
+            self.turn_tokens_used,
+            self.token_budget.max_turn_tokens(),
+            &quota_summary,
+            self.session_tokens_used,
+            now_unix_secs(),
+        );
+        let ring_pct = meter_ring_pct(&meter);
+        let ring_label = meter_label(&meter);
+        let ring_color = quota_level_color(ring_pct.unwrap_or(0.0));
         let ring_summary_clone = quota_summary.clone();
         let ring_refresh_view = view.clone();
         let ring_usage_view = view.clone();
@@ -5296,27 +6977,23 @@ impl HubNeuroApp {
                     .px(px(8.))
                     .items_center()
                     .gap(px(6.))
-                    .child(
-                        ProgressCircle::new("composer-progress-circle")
-                            .value(ring_pct)
-                            .loading(self.streaming)
-                            .color(if ring_pct == 0.0 && !self.streaming {
-                                theme::text_dim()
-                            } else {
-                                ring_color
-                            })
-                            .w(px(16.))
-                            .h(px(16.)),
-                    )
-                    .when_some(ring_label, |this, text| {
+                    .when_some(ring_pct, |this, pct| {
                         this.child(
-                            div()
-                                .text_xs()
-                                .font_medium()
-                                .text_color(theme::text_muted())
-                                .child(SharedString::from(text)),
+                            ProgressCircle::new("composer-progress-circle")
+                                .value(pct)
+                                .loading(self.streaming)
+                                .color(ring_color)
+                                .w(px(16.))
+                                .h(px(16.)),
                         )
-                    }),
+                    })
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_medium()
+                            .text_color(theme::text_muted())
+                            .child(SharedString::from(ring_label)),
+                    ),
             ))
             .content(move |_, _, cx| {
                 let dismiss = cx.entity().downgrade();
@@ -5548,6 +7225,18 @@ impl HubNeuroApp {
                                                                                     this.status_is_error = false;
                                                                                     cx.notify();
                                                                                 }
+                                                                                ErrorBannerAction::RetryLast => {
+                                                                                    this.error_banner = None;
+                                                                                    if !this.is_busy()
+                                                                                        && let Some((last_prompt, force_write)) = this.last_submitted_prompt.clone()
+                                                                                    {
+                                                                                        this.submit_prompt_with_options(last_prompt, force_write, window, cx);
+                                                                                    } else {
+                                                                                        this.status = Some("Нет запроса для повтора.".to_owned());
+                                                                                        this.status_is_error = false;
+                                                                                        cx.notify();
+                                                                                    }
+                                                                                }
                                                                             },
                                                                         );
                                                                     }
@@ -5654,6 +7343,315 @@ impl HubNeuroApp {
                             )
                         },
                     )
+                    .child({
+                        let draft_text = self.prompt_input.read(cx).value().to_string();
+                        let draft_bytes = serde_json::to_vec(&ChatMessage::user(&draft_text))
+                            .map(|bytes| bytes.len())
+                            .unwrap_or(draft_text.len());
+                        let ext_bytes = self
+                            .context_inventory_summary
+                            .as_ref()
+                            .map(|s| s.total_external_bytes)
+                            .unwrap_or(0);
+                        let est_input_tokens =
+                            u64::try_from(draft_bytes.saturating_add(ext_bytes))
+                                .unwrap_or(u64::MAX)
+                                .div_ceil(4);
+                        let pre_send_count = if !draft_text.is_empty() || ext_bytes > 0 {
+                            hubneuro_core::context::cost::Count::Estimate(
+                                hubneuro_core::ledger::Tokens(est_input_tokens),
+                            )
+                        } else {
+                            hubneuro_core::context::cost::Count::Unknown
+                        };
+                        let is_hub = is_hubneuro_default_endpoint(&self.config.api_base_url);
+                        let pre_send_window = if is_hub {
+                            let server = self.quota.server_quota.as_ref();
+                            hubneuro_core::usage_view::WindowState {
+                                unit: hubneuro_core::usage_view::SpendUnit::Credits,
+                                limit: server.map(|s| s.five_hour_limit_micro_usd),
+                                remaining: server.and_then(|s| s.five_hour_remaining_micro_usd),
+                                kind: hubneuro_core::usage_view::WindowKind::Rolling {
+                                    width_secs: hubneuro_core::usage_view::ROLLING_FIVE_HOUR_SECS,
+                                    next_release_at: None,
+                                    next_release_amount: None,
+                                },
+                            }
+                        } else {
+                            hubneuro_core::usage_view::WindowState {
+                                unit: hubneuro_core::usage_view::SpendUnit::Usd,
+                                limit: None,
+                                remaining: None,
+                                kind: hubneuro_core::usage_view::WindowKind::Fixed {
+                                    reset_at_utc: None,
+                                },
+                            }
+                        };
+                        let raw_model = self.model_input.read(cx).value().trim().to_owned();
+                        let active_model = select_default_model_for_endpoint(
+                            &raw_model,
+                            &self.models,
+                            is_hub,
+                        );
+                        let active_meta = self.quota.model_meta(&active_model);
+                        // Never substitute a missing model output cap with 0.
+                        let output_cap_opt = active_meta
+                            .and_then(|m| m.max_output_tokens)
+                            .filter(|&v| v > 0)
+                            .map(u64::from);
+                        let (pre_send_price, pre_send_basis) = match (
+                            est_input_tokens > 0,
+                            output_cap_opt,
+                            active_meta.and_then(|m| m.exact_rate),
+                        ) {
+                            (true, Some(output_cap_tokens), Some(card)) => {
+                                match hubneuro_core::usage_view::estimate(
+                                    hubneuro_core::ledger::Tokens(est_input_tokens),
+                                    hubneuro_core::ledger::Tokens(output_cap_tokens),
+                                    &card,
+                                ) {
+                                    Ok(price) => {
+                                        (price, hubneuro_core::usage_view::QuoteBasis::Estimate)
+                                    }
+                                    Err(_) => (
+                                        hubneuro_core::usage_view::PriceView::Unknown,
+                                        hubneuro_core::usage_view::QuoteBasis::Unavailable,
+                                    ),
+                                }
+                            }
+                            _ => (
+                                hubneuro_core::usage_view::PriceView::Unknown,
+                                hubneuro_core::usage_view::QuoteBasis::Unavailable,
+                            ),
+                        };
+                        let excluded_for_next: BTreeSet<String> = {
+                            let mut set = self.next_build_disabled_skills.clone();
+                            if let Some(sid) = self.active_session_id
+                                && let Some(s) = self.session_disabled_skills.get(&sid)
+                            {
+                                set.extend(s.iter().cloned());
+                            }
+                            set
+                        };
+                        let next_build_lines = cost_view::build_next_build_lines(
+                            draft_bytes,
+                            ext_bytes,
+                            &self.last_skills_applied,
+                            &excluded_for_next,
+                        );
+                        let next_build_rows = cost_view::build_rows_from_lines(&next_build_lines);
+                        let draft_epoch = self.next_build_draft_epoch;
+                        let _show_cost_ring = cost_view::should_render_percentage_ring(
+                            pre_send_window.remaining.is_some(),
+                            pre_send_window.limit.is_some(),
+                            &pre_send_price,
+                        );
+                        let live_cache_share = hubneuro_core::cache_share_from_receipts(
+                            self.session_receipts.values().map(std::sync::Arc::as_ref),
+                        );
+                        let cache_label = cost_view::format_cache_share_ru(live_cache_share);
+                        let now_u64 = now_unix_secs().max(0) as u64;
+                        let one_line = format!(
+                            "{} · кэш: {cache_label}",
+                            cost_view::format_pre_send_line(
+                                &pre_send_price,
+                                pre_send_basis,
+                                pre_send_count,
+                                &pre_send_window,
+                                now_u64,
+                            )
+                        );
+                        let toggle_view = view.clone();
+                        let expanded = self.cost_breakdown_open;
+                        let inv_summary = self.context_inventory_summary.clone();
+                        let live_pace = hubneuro_core::usage_view::pace(
+                            &self.session_spend_samples,
+                            now_u64,
+                            &pre_send_window,
+                        );
+                        let pace_line = cost_view::format_pace_ru(&live_pace, &pre_send_window);
+                        v_flex()
+                            .w_full()
+                            .gap(px(4.))
+                            .child(
+                                h_flex()
+                                    .id("cost-inspector-toggle")
+                                    .w_full()
+                                    .px(px(10.))
+                                    .py(px(4.))
+                                    .rounded(px(8.))
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme::bg_elevated()))
+                                    .on_click(move |_, _, cx| {
+                                        if let Some(view) = toggle_view.upgrade() {
+                                            view.update(cx, |this, cx| {
+                                                this.cost_breakdown_open =
+                                                    !this.cost_breakdown_open;
+                                                cx.notify();
+                                            });
+                                        }
+                                    })
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_xs()
+                                            .text_color(theme::text_dim())
+                                            .child(SharedString::from(one_line)),
+                                    )
+                                    .child(
+                                        Icon::new(if expanded {
+                                            IconName::ChevronDown
+                                        } else {
+                                            IconName::ChevronRight
+                                        })
+                                        .size(px(12.))
+                                        .text_color(theme::text_dim()),
+                                    ),
+                            )
+                            .when(expanded, |panel| {
+                                panel.child(
+                                    v_flex()
+                                        .w_full()
+                                        .px(px(12.))
+                                        .py(px(8.))
+                                        .gap(px(4.))
+                                        .rounded(px(8.))
+                                        .bg(theme::bg_surface())
+                                        .border_1()
+                                        .border_color(theme::border_subtle())
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme::text_muted())
+                                                .child(SharedString::from(pace_line)),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme::text_dim())
+                                                .child(SharedString::from(format!(
+                                                    "Кэш: {cache_label} (история v9 не хранит признак наличия метрики кэша)"
+                                                ))),
+                                        )
+                                        .when_some(inv_summary, |col, summary| {
+                                            col.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme::text_dim())
+                                                    .child(SharedString::from(format!(
+                                                        "{}: одобрено {} · карантин {} · отклонено {} · {} Б",
+                                                        cost_view::bucket_label_ru(
+                                                            hubneuro_core::context::cost::Bucket::External
+                                                        ),
+                                                        summary.approved_count,
+                                                        summary.quarantined_count,
+                                                        summary.rejected_count,
+                                                        summary.total_external_bytes
+                                                    ))),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme::text_dim())
+                                                .child(SharedString::from(format!(
+                                                    "Следующая сборка #{draft_epoch}"
+                                                ))),
+                                        )
+                                        .children(next_build_rows.into_iter().enumerate().map(
+                                            |(idx, row)| {
+                                                let row_source = row.source_label.clone();
+                                                let row_is_skill = row.bucket_label == "Встроенные навыки";
+                                                let row_excluded =
+                                                    excluded_for_next.contains(&row_source);
+                                                let toggle_view = view.clone();
+                                                h_flex()
+                                                    .w_full()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(6.))
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .text_xs()
+                                                            .text_color(theme::text_dim())
+                                                            .child(SharedString::from(format!(
+                                                                "{}: {} · {} ({})",
+                                                                row.bucket_label,
+                                                                row.source_label,
+                                                                row.tokens_label,
+                                                                row.inclusion_label
+                                                            ))),
+                                                    )
+                                                    .child(if row.can_disable_next_build {
+                                                        Button::new(SharedString::from(format!(
+                                                            "cost-excl-{idx}"
+                                                        )))
+                                                        .outline()
+                                                        .label("Исключить")
+                                                        .on_click(move |_, _, cx| {
+                                                            if let Some(view) =
+                                                                toggle_view.upgrade()
+                                                            {
+                                                                view.update(cx, |this, cx| {
+                                                                    this.next_build_disabled_skills
+                                                                        .insert(row_source.clone());
+                                                                    this.next_build_draft_epoch =
+                                                                        this.next_build_draft_epoch
+                                                                            .wrapping_add(1);
+                                                                    cx.notify();
+                                                                });
+                                                            }
+                                                        })
+                                                        .into_any_element()
+                                                    } else if row_is_skill && row_excluded {
+                                                        Button::new(SharedString::from(format!(
+                                                            "cost-incl-{idx}"
+                                                        )))
+                                                        .outline()
+                                                        .label("Вернуть")
+                                                        .on_click(move |_, _, cx| {
+                                                            if let Some(view) =
+                                                                toggle_view.upgrade()
+                                                            {
+                                                                view.update(cx, |this, cx| {
+                                                                    this.next_build_disabled_skills
+                                                                        .remove(&row_source);
+                                                                    if let Some(sid) =
+                                                                        this.active_session_id
+                                                                        && let Some(set) = this
+                                                                            .session_disabled_skills
+                                                                            .get_mut(&sid)
+                                                                    {
+                                                                        set.remove(&row_source);
+                                                                    }
+                                                                    this.next_build_draft_epoch =
+                                                                        this.next_build_draft_epoch
+                                                                            .wrapping_add(1);
+                                                                    cx.notify();
+                                                                });
+                                                            }
+                                                        })
+                                                        .into_any_element()
+                                                    } else {
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(theme::text_dim())
+                                                            .child("обязателен")
+                                                            .into_any_element()
+                                                    })
+                                            },
+                                        )),
+                                )
+                            })
+                    })
                     .when_some(self.status.clone(), |this, status| {
                         let color = if self.status_is_error {
                             theme::danger()
@@ -5699,6 +7697,15 @@ impl HubNeuroApp {
                                     .find(|s| s.id == skill_id)
                                     .map(|s| s.title.clone())
                                     .unwrap_or_else(|| skill_id.clone());
+                                let skipped_reason = self
+                                    .last_skills_skipped
+                                    .iter()
+                                    .find(|o| o.id == skill_id)
+                                    .map(|o| o.reason);
+                                let chip_text = match skipped_reason {
+                                    Some(reason) => format!("Навык пропущен ({})", reason.label_ru()),
+                                    None => format!("Навык выбран: {label}"),
+                                };
                                 let clear_view = view.clone();
                                 this.child(
                                     h_flex()
@@ -5717,7 +7724,7 @@ impl HubNeuroApp {
                                                 .border_color(theme::accent_border())
                                                 .text_xs()
                                                 .text_color(theme::accent())
-                                                .child(SharedString::from(format!("Навык: {label}")))
+                                                .child(SharedString::from(chip_text))
                                                 .child(
                                                     div()
                                                         .id("clear-pending-skill")
@@ -5728,6 +7735,7 @@ impl HubNeuroApp {
                                                             if let Some(view) = clear_view.upgrade() {
                                                                 view.update(cx, |this, cx| {
                                                                     this.pending_skill_id = None;
+                                                                    this.last_skills_skipped.clear();
                                                                     cx.notify();
                                                                 });
                                                             }
@@ -5737,6 +7745,94 @@ impl HubNeuroApp {
                                         ),
                                 )
                             })
+                            .when(
+                                self.pending_skill_id.is_none()
+                                    && (!self.last_skills_applied.is_empty()
+                                        || !self.last_skills_skipped.is_empty()),
+                                |this| {
+                                    let mut row = h_flex().w_full().flex_wrap().items_center().gap(px(6.));
+                                    for (idx, skill_id) in self.last_skills_applied.iter().cloned().enumerate() {
+                                        let label = self
+                                            .skills
+                                            .iter()
+                                            .find(|s| s.id == skill_id)
+                                            .map(|s| s.title.clone())
+                                            .unwrap_or_else(|| skill_id.clone());
+                                        let disable_view = view.clone();
+                                        let disable_id = skill_id.clone();
+                                        row = row.child(
+                                            h_flex()
+                                                .items_center()
+                                                .gap(px(6.))
+                                                .px(px(8.))
+                                                .py(px(3.))
+                                                .rounded(px(6.))
+                                                .bg(theme::bg_elevated())
+                                                .border_1()
+                                                .border_color(theme::border_subtle())
+                                                .text_xs()
+                                                .text_color(theme::text_muted())
+                                                .child(SharedString::from(format!(
+                                                    "Включён в запрос: {label}"
+                                                )))
+                                                .child(
+                                                    div()
+                                                        .id(SharedString::from(format!("disable-skill-{idx}")))
+                                                        .px(px(2.))
+                                                        .cursor_pointer()
+                                                        .text_color(theme::text_dim())
+                                                        .tooltip(|window, cx| {
+                                                            Tooltip::new(
+                                                                "Отключить этот навык в текущем чате (действует до закрытия приложения)",
+                                                            )
+                                                            .build(window, cx)
+                                                        })
+                                                        .hover(|s| s.text_color(theme::text_primary()))
+                                                        .on_click(move |_, _, cx| {
+                                                            if let Some(view) = disable_view.upgrade() {
+                                                                view.update(cx, |this, cx| {
+                                                                    if let Some(sid) = this.active_session_id {
+                                                                        this.session_disabled_skills
+                                                                            .entry(sid)
+                                                                            .or_default()
+                                                                            .insert(disable_id.clone());
+                                                                    }
+                                                                    this.last_skills_applied.retain(|id| id != &disable_id);
+                                                                    this.last_skills_skipped.push(Omitted {
+                                                                        id: disable_id.clone(),
+                                                                        reason: Skip::Disabled,
+                                                                    });
+                                                                    cx.notify();
+                                                                });
+                                                            }
+                                                        })
+                                                        .child("×"),
+                                                ),
+                                        );
+                                    }
+                                    if self.last_skills_applied.is_empty()
+                                        && let Some(first) = self.last_skills_skipped.first()
+                                    {
+                                        row = row.child(
+                                            h_flex()
+                                                .items_center()
+                                                .px(px(8.))
+                                                .py(px(3.))
+                                                .rounded(px(6.))
+                                                .bg(theme::bg_elevated())
+                                                .border_1()
+                                                .border_color(theme::border_subtle())
+                                                .text_xs()
+                                                .text_color(theme::text_muted())
+                                                .child(SharedString::from(format!(
+                                                    "Навык пропущен ({})",
+                                                    first.reason.label_ru()
+                                                ))),
+                                        );
+                                    }
+                                    this.child(row)
+                                },
+                            )
                             .child(Input::new(&self.prompt_input).appearance(false).w_full())
                             .child(
                                 h_flex()
@@ -5922,85 +8018,127 @@ impl HubNeuroApp {
         let has_workspace = !self.active_workspace.trim().is_empty();
         let cards = starter_task_cards(has_workspace);
 
-        let mut grid = h_flex().w_full().max_w(px(660.)).items_stretch().gap(px(10.));
-        for (idx, card) in cards.into_iter().enumerate() {
-            let prompt_view = view.clone();
-            let prompt_text = card.prompt.to_owned();
-            let icon = match card.kind {
-                StarterCardKind::Explain => IconName::FolderOpen,
-                StarterCardKind::Build => IconName::Layers,
-                StarterCardKind::Text => IconName::SquarePen,
-            };
-            grid = grid.child(
-                v_flex()
-                    .id(SharedString::from(format!("starter-card-{idx}")))
-                    .flex_1()
-                    .min_w_0()
-                    .p(px(14.))
-                    .gap(px(8.))
-                    .rounded(px(12.))
-                    .bg(theme::bg_surface())
-                    .border_1()
-                    .border_color(theme::border_subtle())
-                    .cursor_pointer()
-                    .hover(|s| {
-                        s.bg(theme::bg_elevated())
-                            .border_color(theme::accent_border())
-                    })
-                    .on_click(move |_, window, cx| {
-                        if let Some(view) = prompt_view.upgrade() {
-                            view.update(cx, |this, cx| {
-                                let text = prompt_text.clone();
-                                this.prompt_input.update(cx, |state, cx| {
-                                    state.set_value(text, window, cx);
-                                    state.focus(window, cx);
+        let mut grid = v_flex().w_full().max_w(px(660.)).gap(px(10.));
+        for (row_idx, row_cards) in cards.chunks(2).enumerate() {
+            let mut row = h_flex().w_full().items_stretch().gap(px(10.));
+            for (col_idx, card) in row_cards.iter().enumerate() {
+                let idx = row_idx * 2 + col_idx;
+                let prompt_view = view.clone();
+                let prompt_text = card.prompt.to_owned();
+                let icon = match card.kind {
+                    StarterCardKind::PcCheck => IconName::Cpu,
+                    StarterCardKind::Network => IconName::Activity,
+                    StarterCardKind::DiskSpace => IconName::ChartColumn,
+                    StarterCardKind::FilesCsv => IconName::FileText,
+                    StarterCardKind::CodeFix => IconName::SquarePen,
+                };
+                row = row.child(
+                    v_flex()
+                        .id(SharedString::from(format!("starter-card-{idx}")))
+                        .flex_1()
+                        .min_w_0()
+                        .p(px(14.))
+                        .gap(px(8.))
+                        .rounded(px(12.))
+                        .bg(theme::bg_surface())
+                        .border_1()
+                        .border_color(theme::border_subtle())
+                        .cursor_pointer()
+                        .hover(|s| {
+                            s.bg(theme::bg_elevated())
+                                .border_color(theme::accent_border())
+                        })
+                        .on_click(move |_, window, cx| {
+                            if let Some(view) = prompt_view.upgrade() {
+                                view.update(cx, |this, cx| {
+                                    let text = prompt_text.clone();
+                                    this.prompt_input.update(cx, |state, cx| {
+                                        state.set_value(text, window, cx);
+                                        state.focus(window, cx);
+                                    });
+                                    this.set_status(
+                                        "Подставил шаблон — добавьте детали и нажмите Enter (0 токенов до отправки).",
+                                        false,
+                                        cx,
+                                    );
                                 });
-                                this.set_status(
-                                    "Подставил шаблон — добавьте детали и нажмите Enter (0 токенов до отправки).",
-                                    false,
-                                    cx,
-                                );
-                            });
-                        }
-                    })
-                    .child(
-                        div()
-                            .w(px(30.))
-                            .h(px(30.))
-                            .rounded(px(8.))
-                            .bg(theme::accent_soft())
-                            .border_1()
-                            .border_color(theme::accent_border())
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(Icon::new(icon).size(px(15.)).text_color(theme::accent())),
-                    )
-                    .child(
-                        v_flex()
-                            .gap(px(4.))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_medium()
-                                    .text_color(theme::text_primary())
-                                    .child(card.title),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme::text_muted())
-                                    .child(card.description),
-                            ),
-                    ),
-            );
+                            }
+                        })
+                        .child(
+                            div()
+                                .w(px(30.))
+                                .h(px(30.))
+                                .rounded(px(8.))
+                                .bg(theme::accent_soft())
+                                .border_1()
+                                .border_color(theme::accent_border())
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(Icon::new(icon).size(px(15.)).text_color(theme::accent())),
+                        )
+                        .child(
+                            v_flex()
+                                .gap(px(4.))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_medium()
+                                        .text_color(theme::text_primary())
+                                        .child(card.title),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::text_muted())
+                                        .child(card.description),
+                                ),
+                        ),
+                );
+            }
+            grid = grid.child(row);
         }
+
+        let quick_guide = v_flex()
+            .w_full()
+            .max_w(px(660.))
+            .p(px(12.))
+            .gap(px(6.))
+            .rounded(px(12.))
+            .bg(theme::bg_surface())
+            .border_1()
+            .border_color(theme::border_subtle())
+            .child(
+                div()
+                    .text_xs()
+                    .font_semibold()
+                    .text_color(theme::text_primary())
+                    .child("Как это работает — 3 шага"),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme::text_muted())
+                    .child("1. Проверить ПК: спросите «почему лагает» и нажмите «Разрешить» — посмотрю CPU, память, диски и названия процессов (личные файлы не читаю)."),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme::text_muted())
+                    .child("2. Файлы и логи игры: нажмите «Выбрать папку» и режим «Код» — работаю только внутри выбранной папки, с откатом правок."),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme::text_muted())
+                    .child("3. Если не получается: в Настройках нажмите «Скопировать диагностику (без ключа)» — отчёт без ключей и личных файлов."),
+            );
 
         let pick_view = view.clone();
         let pick_view_empty = view.clone();
         v_flex()
             .w_full()
-            .max_w(px(620.))
+            .max_w(px(660.))
             .py(px(16.))
             .items_center()
             .gap(px(14.))
@@ -6085,6 +8223,7 @@ impl HubNeuroApp {
                                             if let Some(view) = clear_view.upgrade() {
                                                 view.update(cx, |this, cx| {
                                                     this.active_workspace.clear();
+                                                    this.invalidate_skill_import();
                                                     this.active_session_id = None;
                                                     this.memory_confirm_clear = false;
                                                     this.memory_status = None;
@@ -6152,11 +8291,12 @@ impl HubNeuroApp {
                             .child(if has_workspace {
                                 "Опишите задачу обычным языком — перед правками файлов спрошу подтверждение."
                             } else {
-                                "Можно сразу общаться без папки или выбрать папку проекта для работы с файлами."
+                                "Без папки я отвечаю на вопросы и могу проверить состояние ПК (CPU, память, диски, процессы). Чтобы работать с файлами — нажмите «Выбрать папку»."
                             }),
                     ),
             )
             .child(div().pt(px(10.)).w_full().flex().justify_center().child(grid))
+            .child(div().pt(px(8.)).w_full().flex().justify_center().child(quick_guide))
             .with_animation(
                 "empty-hero-enter",
                 Animation::new(Duration::from_millis(240)).with_easing(ease_out),
@@ -6171,8 +8311,46 @@ impl HubNeuroApp {
     ) -> impl IntoElement {
         let view = cx.entity().downgrade();
         let toggle_key = approval.call_id.clone();
-        let heading = tool_action_label(&approval.tool_name, approval.request.kind);
-        let is_shell = approval.request.kind == ToolKind::Shell;
+        let bound_id = approval.approval_id;
+        let is_bound_system_once = matches!(
+            approval.approval_kind,
+            Some(hubneuro_core::security::ApprovalKind::SystemOnce(_))
+        );
+        let is_acp_write = approval.tool_name == "acp_write";
+        let is_system_risk = self.is_system_impact_approval(approval);
+        let heading = if is_bound_system_once {
+            "Подтвердите системное действие"
+        } else {
+            tool_action_label(&approval.tool_name, approval.request.kind)
+        };
+        let is_system_snapshot = approval.tool_name == "system_snapshot";
+        let is_shell = approval.request.kind == ToolKind::Shell || is_system_snapshot;
+        let allow_session = !is_acp_write && !is_system_risk && !approval.request.one_shot_only;
+        let allow_system_once = is_bound_system_once && bound_id.is_some();
+        let note = if is_acp_write {
+            Some(
+                "Внешний движок запрашивает разовую запись файла. Разрешение действует только на эту правку.",
+            )
+        } else if approval.request.one_shot_only
+            && approval.request.kind == ToolKind::Write
+            && !is_acp_write
+            && !is_bound_system_once
+        {
+            Some(
+                "Превышен автоматический лимит правок за ход — подтверждение действует только на это одно изменение.",
+            )
+        } else if is_bound_system_once {
+            Some(
+                "Разрешение действует строго на этот один запуск. Откат изменений ОС не гарантируется.",
+            )
+        } else if is_system_snapshot {
+            Some(
+                "Посмотрю ОС, CPU, GPU/VRAM, температуры, RAM, размеры дисков и названия процессов (без командных строк и содержимого личных файлов) и передам сводку модели. Чтобы не спрашивать снова в этом чате, нажмите «Разрешить на сессию».",
+            )
+        } else {
+            None
+        };
+        let warning_banner = is_system_risk.then_some(hubneuro_core::tools::SYSTEM_IMPACT_WARNING_RU);
         let expanded = self.expanded_diff_keys.contains(&approval.call_id);
 
         let toggle_view = view.clone();
@@ -6185,6 +8363,10 @@ impl HubNeuroApp {
             heading,
             &approval.parsed_diff,
             is_shell,
+            allow_session,
+            allow_system_once,
+            note,
+            warning_banner,
             expanded,
             cx.theme().mono_font_family.clone(),
             move |_, _, cx| {
@@ -6200,21 +8382,45 @@ impl HubNeuroApp {
             move |_, _, cx| {
                 if let Some(view) = once_view.upgrade() {
                     view.update(cx, |this, cx| {
-                        this.resolve_approval(ApprovalChoice::ApproveOnce, cx);
+                        if let Some(id) = bound_id {
+                            this.resolve_bound_approval(
+                                id,
+                                hubneuro_core::security::ApprovalReply::Once(id),
+                                cx,
+                            );
+                        } else {
+                            this.resolve_approval(ApprovalChoice::ApproveOnce, cx);
+                        }
                     });
                 }
             },
             move |_, _, cx| {
                 if let Some(view) = session_view.upgrade() {
                     view.update(cx, |this, cx| {
-                        this.resolve_approval(ApprovalChoice::ApproveForSession, cx);
+                        if let Some(id) = bound_id {
+                            this.resolve_bound_approval(
+                                id,
+                                hubneuro_core::security::ApprovalReply::Session(id),
+                                cx,
+                            );
+                        } else {
+                            this.resolve_approval(ApprovalChoice::ApproveForSession, cx);
+                        }
                     });
                 }
             },
             move |_, _, cx| {
                 if let Some(view) = deny_view.upgrade() {
                     view.update(cx, |this, cx| {
-                        this.resolve_approval(ApprovalChoice::Deny, cx);
+                        if let Some(id) = bound_id {
+                            this.resolve_bound_approval(
+                                id,
+                                hubneuro_core::security::ApprovalReply::Deny(id),
+                                cx,
+                            );
+                        } else {
+                            this.resolve_approval(ApprovalChoice::Deny, cx);
+                        }
                     });
                 }
             },
@@ -6321,6 +8527,265 @@ impl HubNeuroApp {
             grid = grid.child(row);
         }
 
+        let import_toggle_view = view.clone();
+        let pick_file_view = view.clone();
+        let inspect_paste_view = view.clone();
+        let approve_view = view.clone();
+        let mut import_section = v_flex()
+            .w_full()
+            .p(px(14.))
+            .gap(px(10.))
+            .rounded(px(12.))
+            .bg(theme::bg_surface())
+            .border_1()
+            .border_color(theme::border_subtle())
+            .child(
+                div()
+                    .w_full()
+                    .px(px(10.))
+                    .py(px(8.))
+                    .rounded(px(8.))
+                    .bg(theme::bg_elevated())
+                    .border_1()
+                    .border_color(theme::warning())
+                    .text_xs()
+                    .text_color(theme::warning())
+                    .child("Сторонняя инструкция. Может повлиять на ответ. Доступ к файлам и командам вы разрешаете отдельно."),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme::text_muted())
+                    .child("Поддерживаются локальные файлы SKILL.md и вставка текста (в том числе из каталогов вроде SkillsMP). Перед включением приложение проверит файл на опасные инструкции и покажет превью."),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        Button::new("skill-import-pick-file")
+                            .outline()
+                            .label("Выбрать файл SKILL.md")
+                            .on_click(move |_, _, cx| {
+                                if let Some(view) = pick_file_view.upgrade() {
+                                    view.update(cx, |this, cx| {
+                                        this.pick_skill_md_file(cx);
+                                    });
+                                }
+                            }),
+                    )
+                    .child(
+                        Button::new("skill-import-inspect-paste")
+                            .outline()
+                            .label("Проверить вставленный текст")
+                            .on_click(move |_, _, cx| {
+                                if let Some(view) = inspect_paste_view.upgrade() {
+                                    view.update(cx, |this, cx| {
+                                        let raw = this.skill_import_input.read(cx).value().to_string();
+                                        if raw.trim().is_empty() {
+                                            this.skill_import_error = Some("Вставьте текст SKILL.md перед проверкой.".to_owned());
+                                            cx.notify();
+                                            return;
+                                        }
+                                        this.inspect_skill_import_bytes(raw.into_bytes(), cx);
+                                    });
+                                }
+                            }),
+                    ),
+            )
+            .child(Input::new(&self.skill_import_input));
+
+        if let Some(err) = self.skill_import_error.as_ref() {
+            import_section = import_section.child(
+                div()
+                    .text_xs()
+                    .text_color(theme::danger())
+                    .child(SharedString::from(err.clone())),
+            );
+        }
+
+        if let Some(preview_state) = self.skill_import_preview.as_ref() {
+            let preview = &preview_state.screened;
+            let redacted_view = hubneuro_skills::audit::is_sensitive_or_invalid_screened(preview);
+            let short_sha: String = preview.report.sha256.chars().take(12).collect();
+            let state_label = match preview.disposition {
+                Disposition::Block => "Отклонён",
+                Disposition::ReviewOnly => "Карантин",
+                Disposition::EligibleForConsent => "Проверено · нужно согласие",
+            };
+            let title_text = if redacted_view {
+                "(скрыто: чувствительное содержимое)"
+            } else {
+                preview
+                    .title
+                    .as_deref()
+                    .or_else(|| preview.id.as_ref().map(|id| id.as_str()))
+                    .unwrap_or("(без имени)")
+            };
+            let mut card = v_flex()
+                .w_full()
+                .p(px(12.))
+                .gap(px(6.))
+                .rounded(px(8.))
+                .bg(theme::bg_elevated())
+                .border_1()
+                .border_color(match preview.disposition {
+                    Disposition::Block => theme::danger(),
+                    Disposition::ReviewOnly => theme::warning(),
+                    Disposition::EligibleForConsent => theme::border_subtle(),
+                })
+                .child(
+                    h_flex()
+                        .w_full()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(theme::text_primary())
+                                .child(SharedString::from(format!(
+                                    "{title_text} · {state_label}"
+                                ))),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::text_dim())
+                                .child(SharedString::from(format!(
+                                    "{} Б · ~{} ток. · SHA {}",
+                                    preview.report.bytes, preview.report.est_tokens, short_sha
+                                ))),
+                        ),
+                );
+            if preview.disposition == Disposition::ReviewOnly {
+                card = card.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::warning())
+                        .child("Навык на проверке: найдены подозрительные инструкции. Он не подключится автоматически."),
+                );
+            }
+            for finding in &preview.report.findings {
+                let color = match finding.severity {
+                    Severity::Block => theme::danger(),
+                    Severity::Warn => theme::warning(),
+                    Severity::Info => theme::text_muted(),
+                };
+                let excerpt = if redacted_view {
+                    "[скрыто]"
+                } else {
+                    finding.safe_excerpt.as_str()
+                };
+                card = card.child(
+                    div()
+                        .text_xs()
+                        .text_color(color)
+                        .child(SharedString::from(format!(
+                            "[{} @ {}] {}",
+                            finding.rule, finding.offset, excerpt
+                        ))),
+                );
+            }
+            if let Some(diff_text) = preview.safe_diff.as_ref() {
+                card = card.child(
+                    div()
+                        .text_xs()
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .text_color(theme::text_muted())
+                        .child(SharedString::from(diff_text.clone())),
+                );
+            }
+            if let Some(hint) = preview_state.installed_hint.as_ref() {
+                card = card.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::warning())
+                        .child(SharedString::from(hint.clone())),
+                );
+            }
+            let preview_id = preview_state.preview_id;
+            let can_approve = preview.disposition == Disposition::EligibleForConsent
+                && preview_state.session.is_some()
+                && preview_state.installed_matches;
+            card = card.child(
+                Button::new("skill-import-approve")
+                    .primary()
+                    .disabled(!can_approve)
+                    .label("Разрешить для этой папки")
+                    .on_click(move |_, _, cx| {
+                        if let Some(view) = approve_view.upgrade() {
+                            view.update(cx, |this, cx| {
+                                this.approve_skill_import(preview_id, cx);
+                            });
+                        }
+                    }),
+            );
+            import_section = import_section.child(card);
+        }
+
+        let mut consents_col = v_flex().w_full().gap(px(6.));
+        let card_binding = self.approved_consents_folder.clone();
+        for (idx, consent) in self.approved_external_consents.iter().enumerate() {
+            let revoke_view = view.clone();
+            let source_key = consent.source.clone();
+            let binding = card_binding.clone();
+            let short_sha: String = consent.content_sha256.chars().take(12).collect();
+            consents_col = consents_col.child(
+                h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .px(px(12.))
+                    .py(px(8.))
+                    .rounded(px(8.))
+                    .bg(theme::bg_surface())
+                    .border_1()
+                    .border_color(theme::border_subtle())
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::text_primary())
+                            .child(SharedString::from(format!(
+                                "{} · SHA {}",
+                                consent.source, short_sha
+                            ))),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("skill-revoke-{idx}")))
+                            .outline()
+                            .label("Отозвать доступ")
+                            .on_click(move |_, _, cx| {
+                                if let Some(view) = revoke_view.upgrade() {
+                                    view.update(cx, |this, cx| {
+                                        if let Some((ref folder_id, epoch)) = binding {
+                                            this.revoke_external_consent(
+                                                folder_id,
+                                                epoch,
+                                                &source_key,
+                                                cx,
+                                            );
+                                        } else {
+                                            this.refresh_context_inventory_state();
+                                            this.set_status(
+                                                "Рабочая папка изменилась — обновите список разрешений.",
+                                                true,
+                                                cx,
+                                            );
+                                        }
+                                    });
+                                }
+                            }),
+                    ),
+            );
+        }
+
         div()
             .id("skills-scroll")
             .flex_1()
@@ -6338,53 +8803,72 @@ impl HubNeuroApp {
                     .child(
                         h_flex()
                             .items_center()
+                            .justify_between()
+                            .flex_wrap()
                             .gap(px(10.))
-                            .when(!self.sidebar_open, |this| {
-                                this.child(reopen_sidebar_button(view.clone()))
-                            })
                             .child(
-                                v_flex()
-                                    .gap(px(4.))
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(10.))
+                                    .when(!self.sidebar_open, |this| {
+                                        this.child(reopen_sidebar_button(view.clone()))
+                                    })
                                     .child(
-                                        div()
-                                            .text_2xl()
-                                            .font_semibold()
-                                            .text_color(theme::text_primary())
-                                            .child("Скиллы"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .text_color(theme::text_muted())
-                                            .child(SharedString::from(format!(
-                                                "{} встроенных чистых {} — подключаются автоматически или по кнопке «Попробовать в чате».",
-                                                self.skills.len(),
-                                                ru_plural(self.skills.len(), "навык", "навыка", "навыков"),
-                                            ))),
+                                        v_flex()
+                                            .gap(px(4.))
+                                            .child(
+                                                div()
+                                                    .text_2xl()
+                                                    .font_semibold()
+                                                    .text_color(theme::text_primary())
+                                                    .child("Скиллы"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .text_color(theme::text_muted())
+                                                    .child(SharedString::from(format!(
+                                                        "{} встроенных чистых {} — подключаются автоматически или по кнопке «Попробовать в чате».",
+                                                        self.skills.len(),
+                                                        ru_plural(self.skills.len(), "навык", "навыка", "навыков"),
+                                                    ))),
+                                            ),
                                     ),
+                            )
+                            .child(
+                                Button::new("skill-import-toggle")
+                                    .outline()
+                                    .label("Импортировать навык (SKILL.md)")
+                                    .on_click(move |_, _, cx| {
+                                        if let Some(view) = import_toggle_view.upgrade() {
+                                            view.update(cx, |this, cx| {
+                                                this.skill_import_open = !this.skill_import_open;
+                                                if !this.skill_import_open {
+                                                    this.invalidate_skill_import();
+                                                }
+                                                this.refresh_context_inventory_state();
+                                                cx.notify();
+                                            });
+                                        }
+                                    }),
                             ),
                     )
+                    .when(self.skill_import_open, |this| this.child(import_section))
+                    .when(!self.approved_external_consents.is_empty(), |this| {
+                        this.child(consents_col)
+                    })
                     .when_some(
-                        (!self.active_workspace.trim().is_empty()).then(|| {
-                            let base = std::path::Path::new(self.active_workspace.trim()).join(".hubneuro");
-                            let has_rules = base.join("rules.md").is_file();
-                            let skills_count = std::fs::read_dir(base.join("skills"))
-                                .ok()
-                                .map(|rd| {
-                                    rd.flatten()
-                                        .filter(|entry| entry.path().join("SKILL.md").is_file())
-                                        .count()
-                                })
-                                .unwrap_or(0);
-                            (has_rules, skills_count)
-                        }).filter(|&(has_rules, count)| has_rules || count > 0),
-                        |this, (has_rules, count)| {
+                        self.context_inventory_summary
+                            .as_ref()
+                            .map(|s| (s.quarantined_count, s.rejected_count))
+                            .filter(|&(quarantined, rejected)| quarantined > 0 || rejected > 0),
+                        |this, (quarantined, rejected)| {
                             let mut notes = Vec::new();
-                            if has_rules {
-                                notes.push("rules.md".to_owned());
+                            if quarantined > 0 {
+                                notes.push(format!("{quarantined} на проверке"));
                             }
-                            if count > 0 {
-                                notes.push(format!("{count} локал. {}", ru_plural(count, "навык", "навыка", "навыков")));
+                            if rejected > 0 {
+                                notes.push(format!("{rejected} отклонено"));
                             }
                             this.child(
                                 div()
@@ -6397,7 +8881,7 @@ impl HubNeuroApp {
                                     .text_xs()
                                     .text_color(theme::text_muted())
                                     .child(SharedString::from(format!(
-                                        "В папке найдены неподтверждённые локальные инструкции ({}) — они не подключаются автоматически без вашего согласия.",
+                                        "В папке найдены неподтверждённые или отклонённые локальные инструкции ({}) — они не подключаются автоматически без вашего согласия.",
                                         notes.join(", ")
                                     ))),
                             )
@@ -6545,9 +9029,15 @@ impl HubNeuroApp {
                         .text_xs()
                         .text_color(theme::text_dim())
                         .child(SharedString::from(format!(
-                            "Всего локально: {} · {}",
+                            "Всего локально: {} · {} {}",
                             format_tokens_short(self.usage_windows.total_tokens),
-                            format_credits(self.usage_windows.total_cost_micro_usd)
+                            self.usage_windows.total_requests,
+                            ru_plural(
+                                self.usage_windows.total_requests as usize,
+                                "запрос",
+                                "запроса",
+                                "запросов"
+                            )
                         ))),
                 )
             });
@@ -6756,10 +9246,8 @@ impl HubNeuroApp {
                         ];
                         let mut grid = h_flex().w_full().gap(px(10.));
                         for (label, prompt, cached) in rows {
-                            let hit = compute_cache_hit_pct(prompt, cached);
-                            let pct_text = hit
-                                .map(|p| format!("{p}%"))
-                                .unwrap_or_else(|| "—".to_owned());
+                            let share = compute_cache_share(prompt, cached);
+                            let pct_text = cost_view::format_cache_share_ru(share);
                             grid = grid.child(
                                 v_flex()
                                     .flex_1()
@@ -6780,7 +9268,7 @@ impl HubNeuroApp {
                                         div()
                                             .text_lg()
                                             .font_semibold()
-                                            .text_color(if hit.unwrap_or(0) >= 50 {
+                                            .text_color(if matches!(share, hubneuro_core::usage_view::CacheShare::Percent(p) if p >= 50) {
                                                 theme::success()
                                             } else {
                                                 theme::text_primary()
@@ -6845,6 +9333,7 @@ impl HubNeuroApp {
             });
 
         let log_label = self
+            .diagnostics
             .log_path
             .as_ref()
             .map(|p| p.display().to_string())
@@ -6923,6 +9412,9 @@ impl HubNeuroApp {
                                 .on_click(move |_, _, cx| {
                                     if let Some(view) = back_view.upgrade() {
                                         view.update(cx, |this, cx| {
+                                            this.allow_plaintext_fallback = false;
+                                            this.fallback_consent_required = None;
+                                            this.fallback_challenge = None;
                                             this.active_view = ActiveView::Chat;
                                             this.status = None;
                                             this.status_is_error = false;
@@ -6974,6 +9466,21 @@ impl HubNeuroApp {
             .when_some(self.fallback_consent_required.clone(), |this, detail| {
                 let checkbox_view = view.clone();
                 let confirm_view = view.clone();
+                let current_origin = canonical_endpoint_origin(
+                    self.endpoint_input.read(cx).value().trim(),
+                )
+                .ok();
+                let challenge_checked = self
+                    .fallback_challenge
+                    .as_ref()
+                    .is_some_and(|ch| ch.checked);
+                let challenge_current = self.fallback_challenge.as_ref().is_some_and(|ch| {
+                    current_origin.as_deref() == Some(ch.origin.as_str())
+                        && ch.edit_epoch == self.fallback_edit_epoch
+                        && ch.request == self.fallback_request_seq
+                });
+                let confirm_disabled =
+                    self.validating || !challenge_checked || !challenge_current;
                 this.child(
                     v_flex()
                         .w_full()
@@ -7004,12 +9511,18 @@ impl HubNeuroApp {
                                 .gap(px(10.))
                                 .child(
                                     Checkbox::new("allow-plaintext-fallback-checkbox")
-                                        .checked(self.allow_plaintext_fallback)
+                                        .checked(challenge_checked)
                                         .label("Понимаю риск и разрешаю сохранить ключ в локальный файл")
                                         .on_change(move |checked, _, cx| {
                                             if let Some(view) = checkbox_view.upgrade() {
                                                 view.update(cx, |this, cx| {
-                                                    this.allow_plaintext_fallback = *checked;
+                                                    if let Some(ch) =
+                                                        this.fallback_challenge.as_mut()
+                                                    {
+                                                        ch.checked = *checked;
+                                                    }
+                                                    this.allow_plaintext_fallback =
+                                                        *checked && this.fallback_challenge.is_some();
                                                     cx.notify();
                                                 });
                                             }
@@ -7018,11 +9531,36 @@ impl HubNeuroApp {
                                 .child(
                                     Button::new("confirm-plaintext-fallback")
                                         .outline()
-                                        .label("Разрешить локальный файл")
-                                        .disabled(self.validating)
+                                        .label("Сохранить в файл (с моим согласием)")
+                                        .disabled(confirm_disabled)
                                         .on_click(move |_, _, cx| {
                                             if let Some(view) = confirm_view.upgrade() {
                                                 view.update(cx, |this, cx| {
+                                                    let cur_origin = canonical_endpoint_origin(
+                                                        this.endpoint_input.read(cx).value().trim(),
+                                                    )
+                                                    .unwrap_or_default();
+                                                    let ok = this
+                                                        .fallback_challenge
+                                                        .as_ref()
+                                                        .is_some_and(|ch| {
+                                                            confirm_fallback(
+                                                                ch,
+                                                                &cur_origin,
+                                                                this.fallback_edit_epoch,
+                                                                this.fallback_request_seq,
+                                                            )
+                                                            .is_ok()
+                                                        });
+                                                    if !ok {
+                                                        this.allow_plaintext_fallback = false;
+                                                        this.set_status(
+                                                            "Подтвердите чекбокс согласия для текущего адреса и ключа.",
+                                                            true,
+                                                            cx,
+                                                        );
+                                                        return;
+                                                    }
                                                     this.allow_plaintext_fallback = true;
                                                     this.validate_api_key(cx);
                                                 });
@@ -7164,18 +9702,120 @@ impl HubNeuroApp {
         cx.notify();
     }
 
+    fn next_studio_op_key(
+        &mut self,
+        work: Work,
+        scene: Option<SceneRev>,
+        project: Option<(i64, u32)>,
+        input_tag: &str,
+    ) -> OpKey {
+        self.studio.next_op_seq = self.studio.next_op_seq.wrapping_add(1);
+        let key = OpKey {
+            seq: self.studio.next_op_seq,
+            epoch: self.studio.studio_epoch,
+            work,
+            scene,
+            project,
+            recipient: hubneuro_core::digest_bytes(self.config.api_base_url.as_bytes()),
+            input: hubneuro_core::digest_bytes(input_tag.as_bytes()),
+        };
+        if work != Work::Load {
+            self.studio.active_op = Some(key.clone());
+        }
+        key
+    }
+
+    fn studio_on_scene_field_change(&mut self, is_prompt: bool, value: String) {
+        let idx = self.studio.editing_scene_idx;
+        if let Some(bundle) = self.studio.active_project.as_ref() {
+            if let Some(scene) = bundle.scenes.get(idx) {
+                let changed = if is_prompt {
+                    scene.prompt != value.trim()
+                } else {
+                    scene.narration != value.trim()
+                };
+                if changed {
+                    self.studio.dirty_scene = true;
+                }
+            }
+        } else if let Some(draft) = self.studio.draft_scenes.get_mut(idx) {
+            if is_prompt {
+                draft.prompt = value;
+            } else {
+                draft.narration = value;
+            }
+        }
+    }
+
+    fn studio_select_recipient(
+        &mut self,
+        kind: MediaKind,
+        recipient: Recipient,
+        cx: &mut Context<Self>,
+    ) {
+        self.studio.studio_epoch = self.studio.studio_epoch.wrapping_add(1);
+        match kind {
+            MediaKind::Image => {
+                self.studio.image_recipient = recipient;
+                self.studio.image_endpoint_status = None;
+            }
+            MediaKind::Speech => {
+                self.studio.speech_recipient = recipient;
+                self.studio.speech_endpoint_status = None;
+            }
+            _ => {}
+        }
+        self.studio.status = None;
+        self.refresh_media_state(cx);
+        cx.notify();
+    }
+
     fn refresh_media_state(&mut self, cx: &mut Context<Self>) {
         let tx = self.event_tx.clone();
-        let scope = MediaClientConfig::from_app_config(&self.config).scope_key();
+        let app_cfg = self.config.clone();
+        let scope = MediaClientConfig::from_app_config(&app_cfg).scope_key();
+        let img_rcpt = self.studio.image_recipient.clone();
+        let tts_rcpt = self.studio.speech_recipient.clone();
         let active_pid = self.studio.active_project.as_ref().map(|b| b.project.id);
+        let active_proj_key = self
+            .studio
+            .active_project
+            .as_ref()
+            .map(|b| (b.project.id, b.project.revision));
+        let op_key = self.next_studio_op_key(Work::Load, None, active_proj_key, "refresh");
+        self.studio.quota_view = QuotaView::Loading;
         std::thread::spawn(move || {
             let now = now_unix_secs();
             let ffmpeg = detect_ffmpeg(None);
             let media_root = default_media_root();
+            let media_profiles = MediaProfileStore::default_profiles_path()
+                .as_deref()
+                .and_then(|path| MediaProfileStore::load_profiles(path).ok())
+                .unwrap_or_default();
+            let os_store = KeyringStore::default();
+            let check_status = |rcpt: &Recipient, kind: MediaKind| -> Result<EndpointSnapshot, String> {
+                match rcpt {
+                    Recipient::AppDefault => resolve_endpoint(rcpt, kind, &app_cfg, &media_profiles)
+                        .map_err(|err| err.user_message_ru()),
+                    Recipient::Saved(_) => resolve_endpoint_with_key(
+                        rcpt,
+                        kind,
+                        &app_cfg,
+                        &media_profiles,
+                        &os_store,
+                        false,
+                    )
+                    .map(|client| client.snapshot)
+                    .map_err(|err| err.user_message_ru()),
+                }
+            };
+            let image_endpoint_status = check_status(&img_rcpt, MediaKind::Image);
+            let speech_endpoint_status = check_status(&tts_rcpt, MediaKind::Speech);
             let storage = match Storage::open_default() {
                 Ok(s) => s,
                 Err(err) => {
                     let _ = tx.send(BackendEvent::MediaStateLoaded {
+                        op_key,
                         media_root,
                         quota: None,
                         ffmpeg,
@@ -7183,6 +9823,9 @@ impl HubNeuroApp {
                         recent_speech: Vec::new(),
                         projects: Vec::new(),
                         active_project: None,
+                        media_profiles,
+                        image_endpoint_status: Box::new(image_endpoint_status),
+                        speech_endpoint_status: Box::new(speech_endpoint_status),
                         error: Some(format!("Не удалось открыть хранилище медиа: {err}")),
                     });
                     return;
@@ -7194,14 +9837,11 @@ impl HubNeuroApp {
             let recent_speech =
                 list_recent_assets(&storage, Some(MediaKind::Speech), 20).unwrap_or_default();
             let projects = list_projects(&storage).unwrap_or_default();
-            let active_project = active_pid
-                .and_then(|pid| get_project_with_scenes(&storage, pid).ok().flatten())
-                .or_else(|| {
-                    projects
-                        .first()
-                        .and_then(|p| get_project_with_scenes(&storage, p.id).ok().flatten())
-                });
+            // Never fall back to projects.first() when active_pid is absent or deleted.
+            let active_project =
+                active_pid.and_then(|pid| get_project_with_scenes(&storage, pid).ok().flatten());
             let _ = tx.send(BackendEvent::MediaStateLoaded {
+                op_key,
                 media_root,
                 quota,
                 ffmpeg,
@@ -7209,6 +9849,9 @@ impl HubNeuroApp {
                 recent_speech,
                 projects,
                 active_project,
+                media_profiles,
+                image_endpoint_status: Box::new(image_endpoint_status),
+                speech_endpoint_status: Box::new(speech_endpoint_status),
                 error: None,
             });
         });
@@ -7252,31 +9895,206 @@ impl HubNeuroApp {
         self.studio.status_is_error = false;
         cx.notify();
 
+        let op_key = self.next_studio_op_key(Work::Improve, None, None, &draft);
         let config = self.config.clone();
         let tx = self.event_tx.clone();
         self.runtime.spawn(async move {
             let result: Result<String, String> = async {
                 let client = GatewayClient::from_config(&config)
                     .map_err(|err| format_gateway_error(&err, None))?;
-                let req = ChatRequest::new(
-                    model,
-                    vec![
-                        ChatMessage::system(IMPROVE_IMAGE_PROMPT_SYSTEM),
-                        ChatMessage::user(draft),
-                    ],
+                let route_key = hubneuro_core::protocol::request::route_for_base_url(
+                    client.base_url(),
+                    &model,
+                    hubneuro_core::protocol::Api::ChatCompletions,
                 )
-                .with_max_tokens(260);
-                let mut stream = client
-                    .stream_chat(&req)
-                    .await
-                    .map_err(|err| format_gateway_error(&err, None))?;
+                .map_err(|err| err.to_string())?;
+                let sys_msg = ChatMessage::system(IMPROVE_IMAGE_PROMPT_SYSTEM);
+                let user_msg = ChatMessage::user(draft);
+                let chat_req =
+                    hubneuro_core::gateway::ChatRequest::new(&model, vec![sys_msg.clone(), user_msg.clone()])
+                        .with_max_tokens(260);
+                let est_in = u64::try_from(
+                    IMPROVE_IMAGE_PROMPT_SYSTEM.len().saturating_add(user_msg.content.len()),
+                )
+                .unwrap_or(u64::MAX)
+                .div_ceil(4);
+                let cap_tokens = hubneuro_core::ledger::Tokens(est_in.saturating_add(260));
+                let budgets = std::sync::Arc::new(TurnBudgets::tokens_only(cap_tokens));
+                let mut accounting =
+                    hubneuro_core::runtime::accounting::TurnAccounting::new(op_key.seq, budgets);
+                let charge_id = accounting
+                    .next_charge_id(0)
+                    .map_err(|err| err.to_string())?;
+                let reserved = accounting
+                    .reserve(
+                        charge_id,
+                        hubneuro_core::ledger::Owner::Root,
+                        cap_tokens,
+                        None,
+                        None,
+                    )
+                    .map_err(|err| err.to_string())?;
+                let span_sources = vec![
+                    hubneuro_core::protocol::request::MessageSpanSource::plain(
+                        sys_msg,
+                        hubneuro_core::context::cost::SourceOwnerKey {
+                            kind: 1,
+                            scope: "studio".to_owned(),
+                            id: "system".to_owned(),
+                            revision: "r1".to_owned(),
+                            occurrence: 0,
+                        },
+                        hubneuro_core::context::cost::Bucket::System,
+                        Some(hubneuro_core::context::cost::ProtectedReason::Policy),
+                    ),
+                    hubneuro_core::protocol::request::MessageSpanSource::plain(
+                        user_msg,
+                        hubneuro_core::context::cost::SourceOwnerKey {
+                            kind: 9,
+                            scope: "studio".to_owned(),
+                            id: "draft".to_owned(),
+                            revision: "r1".to_owned(),
+                            occurrence: 1,
+                        },
+                        hubneuro_core::context::cost::Bucket::Request,
+                        Some(hubneuro_core::context::cost::ProtectedReason::RequestPayload),
+                    ),
+                ];
+                let prepared = hubneuro_core::protocol::request::prepare_chat_with_sources(
+                    hubneuro_core::protocol::request::PrepareChatParams {
+                        route: route_key.clone(),
+                        model: &model,
+                        messages: &span_sources,
+                        temperature: None,
+                        max_tokens: Some(260),
+                        tools: None,
+                        draft_epoch: 1,
+                        consent: hubneuro_core::security::digest_bytes(&[]),
+                        folder_generation: 1,
+                        input_count: hubneuro_core::context::cost::Count::Estimate(
+                            hubneuro_core::ledger::Tokens(est_in),
+                        ),
+                        output_cap: Some(hubneuro_core::ledger::Tokens(260)),
+                        tariff: None,
+                        quote_valid_until: Some(
+                            std::time::Instant::now() + std::time::Duration::from_secs(300),
+                        ),
+                    },
+                )
+                .map_err(|err| err.to_string())?;
+                let live_body = hubneuro_core::protocol::request::serialize_chat_request(&chat_req)
+                    .map_err(|err| err.to_string())?;
+                let live_schemas = hubneuro_core::protocol::request::schemas_digest(None)
+                    .map_err(|err| err.to_string())?;
+                let live_stamp = hubneuro_core::protocol::request::build_live_stamp(
+                    1,
+                    &route_key,
+                    hubneuro_core::security::digest_bytes(&[]),
+                    live_schemas,
+                    &live_body,
+                    None,
+                    1,
+                    std::time::Instant::now(),
+                );
+                let authorized = match hubneuro_core::protocol::request::authorize(
+                    prepared,
+                    &live_stamp,
+                ) {
+                    Ok(auth) => auth,
+                    Err(err) => {
+                        let _ = accounting.release_unsent(reserved);
+                        return Err(err.to_string());
+                    }
+                };
+                let mut flight = accounting
+                    .begin_io(reserved)
+                    .map_err(|err| err.to_string())?;
+                let mut stream = client.send_chat(authorized, &mut flight);
                 let mut text = String::new();
-                while let Some(item) = next_chat_event(&mut stream).await {
+                let mut terminal: Option<hubneuro_core::protocol::ChatTerminal> = None;
+                let mut last_raw_usage: Option<hubneuro_core::protocol::RawUsagePresence> = None;
+                let mut observed_output = false;
+                while let Some(item) = hubneuro_core::gateway::next_chat_attempt_event(&mut stream).await {
                     match item {
-                        Ok(ChatEvent::Delta(chunk)) => text.push_str(&chunk),
-                        Ok(ChatEvent::Done) => break,
-                        Err(err) => return Err(format_gateway_error(&err, None)),
+                        hubneuro_core::gateway::ChatAttemptEvent::Event(ChatEvent::Delta(chunk)) => {
+                            observed_output = true;
+                            text.push_str(&chunk);
+                        }
+                        hubneuro_core::gateway::ChatAttemptEvent::Event(ChatEvent::RawUsage(raw)) => {
+                            last_raw_usage = Some(raw.clone());
+                            let _ = accounting.observe(hubneuro_core::runtime::accounting::UsageSample {
+                                charge: charge_id,
+                                seq: None,
+                                mode: hubneuro_core::runtime::accounting::MeterMode::Cumulative,
+                                origin: hubneuro_core::runtime::accounting::SampleOrigin::Provider,
+                                input: raw.prompt_tokens,
+                                output: raw.completion_tokens,
+                                total: raw.total_tokens,
+                                cached_tokens: raw.cached_tokens,
+                                final_sample: false,
+                            });
+                        }
+                        hubneuro_core::gateway::ChatAttemptEvent::Event(ChatEvent::Terminal(term)) => {
+                            terminal = Some(term);
+                            break;
+                        }
+                        hubneuro_core::gateway::ChatAttemptEvent::Failure(failure) => {
+                            let delivery = if observed_output || failure.observed_output {
+                                hubneuro_core::attempt::Delivery::Partial
+                            } else {
+                                failure.delivery
+                            };
+                            let _ = accounting.finish(flight, delivery, None);
+                            return Err(format_gateway_error(&failure.error, None));
+                        }
                         _ => {}
+                    }
+                }
+                match terminal {
+                    Some(hubneuro_core::protocol::ChatTerminal::Text) => {
+                        if let Some(raw) = last_raw_usage.take() {
+                            let _ = accounting.observe(hubneuro_core::runtime::accounting::UsageSample {
+                                charge: charge_id,
+                                seq: None,
+                                mode: hubneuro_core::runtime::accounting::MeterMode::Cumulative,
+                                origin: hubneuro_core::runtime::accounting::SampleOrigin::Provider,
+                                input: raw.prompt_tokens,
+                                output: raw.completion_tokens,
+                                total: raw.total_tokens,
+                                cached_tokens: raw.cached_tokens,
+                                final_sample: true,
+                            });
+                        }
+                        let _ = accounting.finish(
+                            flight,
+                            hubneuro_core::attempt::Delivery::Started,
+                            None,
+                        );
+                    }
+                    Some(hubneuro_core::protocol::ChatTerminal::Truncated) => {
+                        let _ = accounting.finish(
+                            flight,
+                            hubneuro_core::attempt::Delivery::Partial,
+                            None,
+                        );
+                        return Err("Ответ модели обрезан по лимиту длины — попробуйте снова.".to_owned());
+                    }
+                    Some(hubneuro_core::protocol::ChatTerminal::Filtered) => {
+                        let _ = accounting.finish(
+                            flight,
+                            hubneuro_core::attempt::Delivery::Partial,
+                            None,
+                        );
+                        return Err("Ответ модели остановлен фильтром безопасности.".to_owned());
+                    }
+                    Some(hubneuro_core::protocol::ChatTerminal::Calls(_)) | None => {
+                        let delivery = if observed_output {
+                            hubneuro_core::attempt::Delivery::Partial
+                        } else {
+                            hubneuro_core::attempt::Delivery::Unknown
+                        };
+                        let _ = accounting.finish(flight, delivery, None);
+                        return Err("Ответ модели не завершился корректно — попробуйте снова.".to_owned());
                     }
                 }
                 let cleaned = sanitize_improved_prompt(&text);
@@ -7287,7 +10105,7 @@ impl HubNeuroApp {
                 }
             }
             .await;
-            let _ = tx.send(BackendEvent::MediaPromptImproved { result });
+            let _ = tx.send(BackendEvent::MediaPromptImproved { op_key, result });
         });
     }
 
@@ -7302,20 +10120,30 @@ impl HubNeuroApp {
             cx.notify();
             return;
         }
-        if !self.config.has_api_key() {
+        let recipient = self.studio.image_recipient.clone();
+        if !recipient.is_saved() && !self.config.has_api_key() {
             self.studio.status = Some("Сначала укажите API-ключ в Настройках.".to_owned());
+            self.studio.status_is_error = true;
+            cx.notify();
+            return;
+        }
+        if self.studio.is_endpoint_blocked(MediaKind::Image) {
+            self.studio.status = Some(MEDIA_PROFILE_UNAVAILABLE_RU.to_owned());
             self.studio.status_is_error = true;
             cx.notify();
             return;
         }
 
         let size = self.studio.selected_size;
-        let client_cfg = MediaClientConfig::from_app_config(&self.config);
-        let scope = client_cfg.scope_key();
+        let app_cfg = self.config.clone();
+        let profiles = self.studio.media_profiles.clone();
+        let is_default_hub =
+            !recipient.is_saved() && is_hubneuro_default_endpoint(&self.config.api_base_url);
         let tx = self.event_tx.clone();
+        let op_key = self.next_studio_op_key(Work::Generate, None, None, &prompt);
         self.studio.busy = true;
         self.studio.status = Some(
-            if is_hubneuro_default_endpoint(&self.config.api_base_url) {
+            if is_default_hub {
                 "Создаю фото (0 кр.)…"
             } else {
                 "Создаю фото через выбранный сервер…"
@@ -7332,25 +10160,31 @@ impl HubNeuroApp {
             {
                 Ok(rt) => rt,
                 Err(err) => {
-                    let _ = tx.send(BackendEvent::MediaTaskDone {
-                        status: Err(format!("Не удалось запустить задачу: {err}")),
-                        quota: None,
-                        recent_images: None,
-                        recent_speech: None,
-                        projects: None,
-                        active_project: None,
-                        export_dir: None,
-                        render_path: None,
-                    });
+                    send_media_error(&tx, op_key, format!("Не удалось запустить задачу: {err}"));
                     return;
                 }
             };
             rt.block_on(async move {
                 let now = now_unix_secs();
+                let os_store = KeyringStore::default();
+                let resolved = match resolve_endpoint_with_key(
+                    &recipient,
+                    MediaKind::Image,
+                    &app_cfg,
+                    &profiles,
+                    &os_store,
+                    false,
+                ) {
+                    Ok(client) => client,
+                    Err(err) => {
+                        send_media_error(&tx, op_key, err.user_message_ru());
+                        return;
+                    }
+                };
                 let storage = match Storage::open_default() {
                     Ok(s) => s,
                     Err(err) => {
-                        send_media_error(&tx, format!("Ошибка хранилища: {err}"));
+                        send_media_error(&tx, op_key, format!("Ошибка хранилища: {err}"));
                         return;
                     }
                 };
@@ -7359,15 +10193,25 @@ impl HubNeuroApp {
                     None => {
                         send_media_error(
                             &tx,
+                            op_key,
                             "Не удалось определить каталог для сохранения медиа.".to_owned(),
                         );
                         return;
                     }
                 };
-                let res = generate_image(&client_cfg, &storage, &media_root, &scope, &prompt, size, now)
-                    .await;
+                let res = generate_image_for_endpoint(
+                    &resolved,
+                    &storage,
+                    &media_root,
+                    None,
+                    &prompt,
+                    size,
+                    now,
+                )
+                .await;
                 let now_after = now_unix_secs();
-                let quota = MediaQuotaTracker::snapshot(&storage, &scope, now_after).ok();
+                let quota =
+                    MediaQuotaTracker::snapshot(&storage, resolved.scope_key(), now_after).ok();
                 let recent_images =
                     list_recent_assets(&storage, Some(MediaKind::Image), 20).ok();
                 let status = match res {
@@ -7375,6 +10219,7 @@ impl HubNeuroApp {
                     Err(err) => Err(err.user_message_ru()),
                 };
                 let _ = tx.send(BackendEvent::MediaTaskDone {
+                    op_key,
                     status,
                     quota,
                     recent_images,
@@ -7383,6 +10228,7 @@ impl HubNeuroApp {
                     active_project: None,
                     export_dir: None,
                     render_path: None,
+                    offer_draft_export: false,
                 });
             });
         });
@@ -7399,20 +10245,30 @@ impl HubNeuroApp {
             cx.notify();
             return;
         }
-        if !self.config.has_api_key() {
+        let recipient = self.studio.speech_recipient.clone();
+        if !recipient.is_saved() && !self.config.has_api_key() {
             self.studio.status = Some("Сначала укажите API-ключ в Настройках.".to_owned());
+            self.studio.status_is_error = true;
+            cx.notify();
+            return;
+        }
+        if self.studio.is_endpoint_blocked(MediaKind::Speech) {
+            self.studio.status = Some(MEDIA_PROFILE_UNAVAILABLE_RU.to_owned());
             self.studio.status_is_error = true;
             cx.notify();
             return;
         }
 
         let voice = self.studio.selected_voice;
-        let client_cfg = MediaClientConfig::from_app_config(&self.config);
-        let scope = client_cfg.scope_key();
+        let app_cfg = self.config.clone();
+        let profiles = self.studio.media_profiles.clone();
+        let is_default_hub =
+            !recipient.is_saved() && is_hubneuro_default_endpoint(&self.config.api_base_url);
         let tx = self.event_tx.clone();
+        let op_key = self.next_studio_op_key(Work::Generate, None, None, &text);
         self.studio.busy = true;
         self.studio.status = Some(
-            if is_hubneuro_default_endpoint(&self.config.api_base_url) {
+            if is_default_hub {
                 "Озвучиваю текст (0 кр.)…"
             } else {
                 "Озвучиваю текст через выбранный сервер…"
@@ -7429,16 +10285,31 @@ impl HubNeuroApp {
             {
                 Ok(rt) => rt,
                 Err(err) => {
-                    send_media_error(&tx, format!("Не удалось запустить задачу: {err}"));
+                    send_media_error(&tx, op_key, format!("Не удалось запустить задачу: {err}"));
                     return;
                 }
             };
             rt.block_on(async move {
                 let now = now_unix_secs();
+                let os_store = KeyringStore::default();
+                let resolved = match resolve_endpoint_with_key(
+                    &recipient,
+                    MediaKind::Speech,
+                    &app_cfg,
+                    &profiles,
+                    &os_store,
+                    false,
+                ) {
+                    Ok(client) => client,
+                    Err(err) => {
+                        send_media_error(&tx, op_key, err.user_message_ru());
+                        return;
+                    }
+                };
                 let storage = match Storage::open_default() {
                     Ok(s) => s,
                     Err(err) => {
-                        send_media_error(&tx, format!("Ошибка хранилища: {err}"));
+                        send_media_error(&tx, op_key, format!("Ошибка хранилища: {err}"));
                         return;
                     }
                 };
@@ -7447,40 +10318,42 @@ impl HubNeuroApp {
                     None => {
                         send_media_error(
                             &tx,
+                            op_key,
                             "Не удалось определить каталог для сохранения медиа.".to_owned(),
                         );
                         return;
                     }
                 };
-                let res = generate_speech_chunks_resumable(
-                    &client_cfg,
+                let res = generate_speech_chunks_resumable_for_endpoint(
+                    &resolved,
                     &storage,
                     &media_root,
-                    &scope,
                     &text,
                     voice,
                     None,
                     None,
-                    &[2, 5, 12],
+                    &[],
                     now,
                 )
                 .await;
                 let now_after = now_unix_secs();
-                let quota = MediaQuotaTracker::snapshot(&storage, &scope, now_after).ok();
+                let quota =
+                    MediaQuotaTracker::snapshot(&storage, resolved.scope_key(), now_after).ok();
                 let recent_speech =
                     list_recent_assets(&storage, Some(MediaKind::Speech), 20).ok();
                 let status = match res {
-                    Ok(assets) => Ok(format!(
-                        "Готово аудиофайлов: {} ({})",
-                        assets.len(),
-                        assets
-                            .first()
+                    Ok(assets) => {
+                        let paths = assets
+                            .iter()
                             .map(|a| a.relative_path.as_str())
-                            .unwrap_or("")
-                    )),
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        Ok(format!("Готово аудиофайлов: {} ({paths})", assets.len()))
+                    }
                     Err(err) => Err(err.user_message_ru()),
                 };
                 let _ = tx.send(BackendEvent::MediaTaskDone {
+                    op_key,
                     status,
                     quota,
                     recent_images: None,
@@ -7489,36 +10362,76 @@ impl HubNeuroApp {
                     active_project: None,
                     export_dir: None,
                     render_path: None,
+                    offer_draft_export: false,
                 });
             });
         });
     }
 
+    fn studio_flush_draft_scene(&mut self, cx: &Context<Self>) {
+        if self.studio.active_project.is_some() {
+            return;
+        }
+        let idx = self.studio.editing_scene_idx;
+        let prompt = self.studio_scene_prompt.read(cx).value().to_string();
+        let narration = self.studio_scene_narration.read(cx).value().to_string();
+        if let Some(draft) = self.studio.draft_scenes.get_mut(idx) {
+            draft.prompt = prompt;
+            draft.narration = narration;
+            draft.voice = self.studio.selected_voice;
+        }
+    }
+
     fn studio_sync_scene_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let idx = self.studio.editing_scene_idx;
-        let (prompt, narration) = if let Some(bundle) = self.studio.active_project.as_ref() {
+        let (prompt, narration, voice) = if let Some(bundle) = self.studio.active_project.as_ref() {
             bundle
                 .scenes
                 .get(idx)
-                .map(|s| (s.prompt.clone(), s.narration.clone()))
-                .unwrap_or_default()
+                .map(|s| {
+                    self.studio.editor =
+                        Editor::Saved(SceneRev::from_bundle(&bundle.project, s));
+                    (s.prompt.clone(), s.narration.clone(), s.voice)
+                })
+                .unwrap_or_else(|| (String::new(), String::new(), self.studio.selected_voice))
         } else {
+            let sid = self.studio.draft_scene_ids.get(idx).copied().unwrap_or(1);
+            self.studio.editor = Editor::Draft { id: 1, scene: sid };
             self.studio
                 .draft_scenes
                 .get(idx)
-                .map(|s| (s.prompt.clone(), s.narration.clone()))
-                .unwrap_or_default()
+                .map(|s| (s.prompt.clone(), s.narration.clone(), s.voice))
+                .unwrap_or_else(|| (String::new(), String::new(), self.studio.selected_voice))
         };
+        self.studio.selected_voice = voice;
+        self.studio.dirty_scene = false;
         self.studio_scene_prompt
             .update(cx, |s, cx| s.set_value(prompt, window, cx));
         self.studio_scene_narration
             .update(cx, |s, cx| s.set_value(narration, window, cx));
     }
 
+    fn studio_new_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.studio.busy {
+            return;
+        }
+        self.studio.active_project = None;
+        self.studio.editing_scene_idx = 0;
+        self.studio.dirty_scene = false;
+        self.studio.pending_nav_confirm = None;
+        self.studio.pending_unbind = None;
+        self.studio.incomplete_export_offered = false;
+        self.studio.last_export_dir = None;
+        self.studio.last_render_path = None;
+        self.studio_sync_scene_inputs(window, cx);
+        cx.notify();
+    }
+
     fn studio_create_project(&mut self, cx: &mut Context<Self>) {
         if self.studio.busy {
             return;
         }
+        self.studio_flush_draft_scene(cx);
         let raw_title = self.studio_project_title.read(cx).value().trim().to_owned();
         let title = if raw_title.is_empty() {
             "Новый ролик".to_owned()
@@ -7526,13 +10439,10 @@ impl HubNeuroApp {
             raw_title
         };
         let aspect = self.studio.selected_aspect;
-        let voice = self.studio.selected_voice;
-        let mut scenes = self.studio.draft_scenes.clone();
-        for scene in &mut scenes {
-            scene.voice = voice;
-        }
+        let scenes = self.studio.draft_scenes.clone();
         let scope = MediaClientConfig::from_app_config(&self.config).scope_key();
         let tx = self.event_tx.clone();
+        let op_key = self.next_studio_op_key(Work::Generate, None, None, &title);
         self.studio.busy = true;
         self.studio.status = Some("Создаю проект ролика…".to_owned());
         self.studio.status_is_error = false;
@@ -7543,7 +10453,7 @@ impl HubNeuroApp {
             let storage = match Storage::open_default() {
                 Ok(s) => s,
                 Err(err) => {
-                    send_media_error(&tx, format!("Ошибка хранилища: {err}"));
+                    send_media_error(&tx, op_key, format!("Ошибка хранилища: {err}"));
                     return;
                 }
             };
@@ -7552,6 +10462,7 @@ impl HubNeuroApp {
                     let projects = list_projects(&storage).ok();
                     let quota = MediaQuotaTracker::snapshot(&storage, &scope, now).ok();
                     let _ = tx.send(BackendEvent::MediaTaskDone {
+                        op_key,
                         status: Ok(format!(
                             "Проект «{}» создан ({} сцен).",
                             bundle.project.title,
@@ -7564,9 +10475,10 @@ impl HubNeuroApp {
                         active_project: Some(bundle),
                         export_dir: None,
                         render_path: None,
+                        offer_draft_export: false,
                     });
                 }
-                Err(err) => send_media_error(&tx, err.user_message_ru()),
+                Err(err) => send_media_error(&tx, op_key, err.user_message_ru()),
             }
         });
     }
@@ -7577,19 +10489,27 @@ impl HubNeuroApp {
         }
         let tx = self.event_tx.clone();
         self.studio.editing_scene_idx = 0;
+        self.studio.dirty_scene = false;
+        self.studio.pending_nav_confirm = None;
+        self.studio.pending_unbind = None;
+        self.studio.incomplete_export_offered = false;
         self.studio.last_export_dir = None;
         self.studio.last_render_path = None;
+        self.studio.editor = Editor::Loading(project_id);
+        let op_key =
+            self.next_studio_op_key(Work::Load, None, Some((project_id, 0)), &project_id.to_string());
         std::thread::spawn(move || {
             let storage = match Storage::open_default() {
                 Ok(s) => s,
                 Err(err) => {
-                    send_media_error(&tx, format!("Ошибка хранилища: {err}"));
+                    send_media_error(&tx, op_key, format!("Ошибка хранилища: {err}"));
                     return;
                 }
             };
             match get_project_with_scenes(&storage, project_id) {
                 Ok(Some(bundle)) => {
                     let _ = tx.send(BackendEvent::MediaTaskDone {
+                        op_key,
                         status: Ok(format!("Открыт проект «{}».", bundle.project.title)),
                         quota: None,
                         recent_images: None,
@@ -7598,10 +10518,11 @@ impl HubNeuroApp {
                         active_project: Some(bundle),
                         export_dir: None,
                         render_path: None,
+                        offer_draft_export: false,
                     });
                 }
-                Ok(None) => send_media_error(&tx, "Проект не найден.".to_owned()),
-                Err(err) => send_media_error(&tx, err.user_message_ru()),
+                Ok(None) => send_media_error(&tx, op_key, "Проект не найден.".to_owned()),
+                Err(err) => send_media_error(&tx, op_key, err.user_message_ru()),
             }
         });
     }
@@ -7621,9 +10542,20 @@ impl HubNeuroApp {
             let Some(scene) = bundle.scenes.get(idx) else {
                 return;
             };
-            let scene_id = scene.id;
+            let at = SceneRev::from_bundle(&bundle.project, scene);
+            let patch = ScenePatch {
+                prompt,
+                narration,
+                voice,
+                duration_ms: scene.duration_ms,
+            };
             let project_id = bundle.project.id;
-            let duration_ms = scene.duration_ms;
+            let op_key = self.next_studio_op_key(
+                Work::Generate,
+                Some(at),
+                Some((project_id, bundle.project.revision)),
+                &patch.prompt,
+            );
             let tx = self.event_tx.clone();
             self.studio.busy = true;
             cx.notify();
@@ -7632,17 +10564,17 @@ impl HubNeuroApp {
                 let storage = match Storage::open_default() {
                     Ok(s) => s,
                     Err(err) => {
-                        send_media_error(&tx, format!("Ошибка хранилища: {err}"));
+                        send_media_error(&tx, op_key, format!("Ошибка хранилища: {err}"));
                         return;
                     }
                 };
-                match update_scene(&storage, scene_id, &prompt, &narration, voice, duration_ms, now)
-                {
+                match save_scene_cas(&storage, at, &patch, now) {
                     Ok(_) => {
                         let reloaded = get_project_with_scenes(&storage, project_id)
                             .ok()
                             .flatten();
                         let _ = tx.send(BackendEvent::MediaTaskDone {
+                            op_key,
                             status: Ok(format!("Сцена {} сохранена.", idx + 1)),
                             quota: None,
                             recent_images: None,
@@ -7651,15 +10583,17 @@ impl HubNeuroApp {
                             active_project: reloaded,
                             export_dir: None,
                             render_path: None,
+                            offer_draft_export: false,
                         });
                     }
-                    Err(err) => send_media_error(&tx, err.user_message_ru()),
+                    Err(err) => send_media_error(&tx, op_key, err.user_message_ru()),
                 }
             });
         } else if let Some(draft) = self.studio.draft_scenes.get_mut(idx) {
             draft.prompt = prompt;
             draft.narration = narration;
             draft.voice = voice;
+            self.studio.dirty_scene = false;
             self.studio.status = Some(format!("Черновик сцены {} обновлён.", idx + 1));
             self.studio.status_is_error = false;
             cx.notify();
@@ -7673,21 +10607,65 @@ impl HubNeuroApp {
         let Some(bundle) = self.studio.active_project.clone() else {
             return;
         };
-        if !self.config.has_api_key() {
+        let needs_image = bundle
+            .scenes
+            .iter()
+            .any(|s| s.image_asset_id.is_none() && !s.prompt.trim().is_empty());
+        let needs_speech = bundle
+            .scenes
+            .iter()
+            .any(|s| s.audio_asset_id.is_none() && !s.narration.trim().is_empty());
+        let img_rcpt = self.studio.image_recipient.clone();
+        let tts_rcpt = self.studio.speech_recipient.clone();
+
+        if (needs_image && !img_rcpt.is_saved() && !self.config.has_api_key())
+            || (needs_speech && !tts_rcpt.is_saved() && !self.config.has_api_key())
+        {
             self.studio.status = Some("Сначала укажите API-ключ в Настройках.".to_owned());
             self.studio.status_is_error = true;
             cx.notify();
             return;
         }
+        if (needs_image && self.studio.is_endpoint_blocked(MediaKind::Image))
+            || (needs_speech && self.studio.is_endpoint_blocked(MediaKind::Speech))
+        {
+            self.studio.status = Some(MEDIA_PROFILE_UNAVAILABLE_RU.to_owned());
+            self.studio.status_is_error = true;
+            cx.notify();
+            return;
+        }
 
-        let client_cfg = MediaClientConfig::from_app_config(&self.config);
-        let scope = client_cfg.scope_key();
+        // Pre-spend check: reject any multi-chunk scene narration BEFORE any network call.
+        for scene in &bundle.scenes {
+            if scene.audio_asset_id.is_none()
+                && !scene.narration.trim().is_empty()
+                && let Err(err) = ensure_scene_narration_single_chunk(&scene.narration)
+            {
+                self.studio.status = Some(err.user_message_ru());
+                self.studio.status_is_error = true;
+                cx.notify();
+                return;
+            }
+        }
+
+        let app_cfg = self.config.clone();
+        let profiles = self.studio.media_profiles.clone();
+        let scope = MediaClientConfig::from_app_config(&app_cfg).scope_key();
+        let both_hub_default = !img_rcpt.is_saved()
+            && !tts_rcpt.is_saved()
+            && is_hubneuro_default_endpoint(&self.config.api_base_url);
         let img_size = bundle.project.aspect.default_image_size();
         let project_id = bundle.project.id;
+        let op_key = self.next_studio_op_key(
+            Work::Generate,
+            None,
+            Some((project_id, bundle.project.revision)),
+            "generate-missing",
+        );
         let tx = self.event_tx.clone();
         self.studio.busy = true;
         self.studio.status = Some(
-            if is_hubneuro_default_endpoint(&self.config.api_base_url) {
+            if both_hub_default {
                 "Генерирую недостающие сцены (0 кр.)…"
             } else {
                 "Генерирую недостающие сцены через выбранный сервер…"
@@ -7704,15 +10682,52 @@ impl HubNeuroApp {
             {
                 Ok(rt) => rt,
                 Err(err) => {
-                    send_media_error(&tx, format!("Не удалось запустить задачу: {err}"));
+                    send_media_error(&tx, op_key, format!("Не удалось запустить задачу: {err}"));
                     return;
                 }
             };
             rt.block_on(async move {
+                let os_store = KeyringStore::default();
+                let image_client = if needs_image {
+                    match resolve_endpoint_with_key(
+                        &img_rcpt,
+                        MediaKind::Image,
+                        &app_cfg,
+                        &profiles,
+                        &os_store,
+                        false,
+                    ) {
+                        Ok(c) => Some(c),
+                        Err(err) => {
+                            send_media_error(&tx, op_key, err.user_message_ru());
+                            return;
+                        }
+                    }
+                } else {
+                    None
+                };
+                let speech_client = if needs_speech {
+                    match resolve_endpoint_with_key(
+                        &tts_rcpt,
+                        MediaKind::Speech,
+                        &app_cfg,
+                        &profiles,
+                        &os_store,
+                        false,
+                    ) {
+                        Ok(c) => Some(c),
+                        Err(err) => {
+                            send_media_error(&tx, op_key, err.user_message_ru());
+                            return;
+                        }
+                    }
+                } else {
+                    None
+                };
                 let storage = match Storage::open_default() {
                     Ok(s) => s,
                     Err(err) => {
-                        send_media_error(&tx, format!("Ошибка хранилища: {err}"));
+                        send_media_error(&tx, op_key, format!("Ошибка хранилища: {err}"));
                         return;
                     }
                 };
@@ -7721,21 +10736,29 @@ impl HubNeuroApp {
                     None => {
                         send_media_error(
                             &tx,
+                            op_key,
                             "Не удалось определить каталог для сохранения медиа.".to_owned(),
                         );
                         return;
                     }
                 };
-                let mut generated = 0u32;
+                let mut created = 0u32;
+                let mut attached = 0u32;
+                let mut stored_only = 0u32;
+                let mut cur_project_rev = bundle.project.revision;
                 let mut stop_msg: Option<String> = None;
 
                 for scene in &bundle.scenes {
-                    if scene.image_asset_id.is_none() && !scene.prompt.trim().is_empty() {
-                        match generate_image(
-                            &client_cfg,
+                    let mut cur_scene_rev = scene.revision;
+                    if scene.image_asset_id.is_none()
+                        && !scene.prompt.trim().is_empty()
+                        && let Some(client) = image_client.as_ref()
+                    {
+                        match generate_image_for_endpoint(
+                            client,
                             &storage,
                             &media_root,
-                            &scope,
+                            None,
                             &scene.prompt,
                             img_size,
                             now_unix_secs(),
@@ -7743,13 +10766,32 @@ impl HubNeuroApp {
                         .await
                         {
                             Ok(asset) => {
-                                let _ = set_scene_image(
+                                created += 1;
+                                let at = SceneRev {
+                                    project: project_id,
+                                    project_rev: cur_project_rev,
+                                    scene: scene.id,
+                                    scene_rev: cur_scene_rev,
+                                };
+                                match bind_asset_cas(
                                     &storage,
-                                    scene.id,
-                                    asset.id,
+                                    &media_root,
+                                    at,
+                                    Slot::Image,
+                                    &asset,
                                     now_unix_secs(),
-                                );
-                                generated += 1;
+                                ) {
+                                    Attachment::Attached(applied) => {
+                                        attached += 1;
+                                        cur_project_rev = applied.rev.project_rev;
+                                        cur_scene_rev = applied.rev.scene_rev;
+                                    }
+                                    Attachment::StoredOnly { cause, .. } => {
+                                        stored_only += 1;
+                                        stop_msg = Some(cause.user_message_ru());
+                                        break;
+                                    }
+                                }
                             }
                             Err(err) => {
                                 stop_msg = Some(err.user_message_ru());
@@ -7757,31 +10799,47 @@ impl HubNeuroApp {
                             }
                         }
                     }
-                    if scene.audio_asset_id.is_none() && !scene.narration.trim().is_empty() {
-                        match generate_speech_chunks_resumable(
-                            &client_cfg,
+                    if scene.audio_asset_id.is_none()
+                        && !scene.narration.trim().is_empty()
+                        && let Some(client) = speech_client.as_ref()
+                    {
+                        match generate_scene_speech_for_endpoint(
+                            client,
                             &storage,
                             &media_root,
-                            &scope,
+                            project_id,
+                            scene.id,
                             &scene.narration,
                             scene.voice,
-                            Some(project_id),
-                            Some(scene.id),
-                            &[2, 5, 12],
                             now_unix_secs(),
                         )
                         .await
                         {
-                            Ok(assets) => {
-                                if let Some(first) = assets.first() {
-                                    let _ = set_scene_audio(
-                                        &storage,
-                                        scene.id,
-                                        first.id,
-                                        first.duration_ms,
-                                        now_unix_secs(),
-                                    );
-                                    generated += 1;
+                            Ok(asset) => {
+                                created += 1;
+                                let at = SceneRev {
+                                    project: project_id,
+                                    project_rev: cur_project_rev,
+                                    scene: scene.id,
+                                    scene_rev: cur_scene_rev,
+                                };
+                                match bind_asset_cas(
+                                    &storage,
+                                    &media_root,
+                                    at,
+                                    Slot::Speech,
+                                    &asset,
+                                    now_unix_secs(),
+                                ) {
+                                    Attachment::Attached(applied) => {
+                                        attached += 1;
+                                        cur_project_rev = applied.rev.project_rev;
+                                    }
+                                    Attachment::StoredOnly { cause, .. } => {
+                                        stored_only += 1;
+                                        stop_msg = Some(cause.user_message_ru());
+                                        break;
+                                    }
                                 }
                             }
                             Err(err) => {
@@ -7802,10 +10860,15 @@ impl HubNeuroApp {
                 let recent_speech =
                     list_recent_assets(&storage, Some(MediaKind::Speech), 20).ok();
                 let status = match stop_msg {
-                    Some(err) => Err(format!("Создано элементов: {generated}. Пауза: {err}")),
-                    None => Ok(format!("Готово! Сгенерировано элементов: {generated}.")),
+                    Some(err) => Err(format!(
+                        "Создано: {created}, привязано: {attached}, только в библиотеке: {stored_only}. Пауза: {err}"
+                    )),
+                    None => Ok(format!(
+                        "Готово! Создано: {created}, привязано: {attached}."
+                    )),
                 };
                 let _ = tx.send(BackendEvent::MediaTaskDone {
+                    op_key,
                     status,
                     quota,
                     recent_images,
@@ -7814,6 +10877,7 @@ impl HubNeuroApp {
                     active_project,
                     export_dir: None,
                     render_path: None,
+                    offer_draft_export: false,
                 });
             });
         });
@@ -7828,10 +10892,20 @@ impl HubNeuroApp {
         if self.studio.busy {
             return;
         }
-        let Some(project_id) = self.studio.active_project.as_ref().map(|b| b.project.id) else {
+        let Some(bundle) = self.studio.active_project.as_ref() else {
             return;
         };
+        let project_id = bundle.project.id;
+        let project_rev = bundle.project.revision;
+        let slot = if is_image { Slot::Image } else { Slot::Speech };
+        let op_key = self.next_studio_op_key(
+            Work::Replace(slot),
+            None,
+            Some((project_id, project_rev)),
+            &scene_id.to_string(),
+        );
         let tx = self.event_tx.clone();
+        self.studio.pending_unbind = None;
         self.studio.busy = true;
         cx.notify();
         std::thread::spawn(move || {
@@ -7839,7 +10913,7 @@ impl HubNeuroApp {
             let storage = match Storage::open_default() {
                 Ok(s) => s,
                 Err(err) => {
-                    send_media_error(&tx, format!("Ошибка хранилища: {err}"));
+                    send_media_error(&tx, op_key, format!("Ошибка хранилища: {err}"));
                     return;
                 }
             };
@@ -7855,8 +10929,9 @@ impl HubNeuroApp {
                         .flatten();
                     let label = if is_image { "фото" } else { "озвучка" };
                     let _ = tx.send(BackendEvent::MediaTaskDone {
+                        op_key,
                         status: Ok(format!(
-                            "Сцена {}: старое {label} сброшено. Нажмите «Сгенерировать недостающие сцены».",
+                            "Сцена {}: {label} отвязано (файл сохранён в библиотеке).",
                             scene.position + 1
                         )),
                         quota: None,
@@ -7866,9 +10941,10 @@ impl HubNeuroApp {
                         active_project: reloaded,
                         export_dir: None,
                         render_path: None,
+                        offer_draft_export: false,
                     });
                 }
-                Err(err) => send_media_error(&tx, err.user_message_ru()),
+                Err(err) => send_media_error(&tx, op_key, err.user_message_ru()),
             }
         });
     }
@@ -7888,6 +10964,12 @@ impl HubNeuroApp {
             cx.notify();
             return;
         };
+        let op_key = self.next_studio_op_key(
+            Work::Render,
+            None,
+            Some((bundle.project.id, bundle.project.revision)),
+            "render-mp4",
+        );
         let tx = self.event_tx.clone();
         self.studio.busy = true;
         self.studio.status = Some("Собираю MP4 через FFmpeg…".to_owned());
@@ -7901,7 +10983,7 @@ impl HubNeuroApp {
             {
                 Ok(rt) => rt,
                 Err(err) => {
-                    send_media_error(&tx, format!("Не удалось запустить задачу: {err}"));
+                    send_media_error(&tx, op_key, format!("Не удалось запустить задачу: {err}"));
                     return;
                 }
             };
@@ -7909,7 +10991,7 @@ impl HubNeuroApp {
                 let storage = match Storage::open_default() {
                     Ok(s) => s,
                     Err(err) => {
-                        send_media_error(&tx, format!("Ошибка хранилища: {err}"));
+                        send_media_error(&tx, op_key, format!("Ошибка хранилища: {err}"));
                         return;
                     }
                 };
@@ -7918,44 +11000,47 @@ impl HubNeuroApp {
                     None => {
                         send_media_error(
                             &tx,
+                            op_key,
                             "Не удалось определить каталог для сохранения медиа.".to_owned(),
                         );
                         return;
                     }
                 };
-                let mut images = Vec::new();
-                let mut audios = Vec::new();
-                let mut durations = Vec::new();
-                for scene in &bundle.scenes {
-                    let Some(img_id) = scene.image_asset_id else {
+                let verified = match validate_bundle(&storage, &media_root, &bundle, false) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        send_media_error(&tx, op_key, err.user_message_ru());
+                        return;
+                    }
+                };
+                let timings = match plan_timeline(&bundle.scenes, bundle.project.fps) {
+                    Ok(t) => t,
+                    Err(err) => {
+                        send_media_error(&tx, op_key, err.user_message_ru());
+                        return;
+                    }
+                };
+                let mut images = Vec::with_capacity(verified.scenes.len());
+                let mut audios = Vec::with_capacity(verified.scenes.len());
+                let mut durations = Vec::with_capacity(verified.scenes.len());
+                for (vs, timing) in verified.scenes.iter().zip(timings.iter()) {
+                    let Some(img_path) = vs.image_path.clone() else {
                         send_media_error(
                             &tx,
-                            format!("У сцены {} ещё нет фото.", scene.position + 1),
+                            op_key,
+                            format!("У сцены {} нет проверенного фото.", vs.scene.position + 1),
                         );
                         return;
                     };
-                    let Ok(Some(img_asset)) = get_asset(&storage, img_id) else {
-                        send_media_error(&tx, "Файл фото не найден в хранилище.".to_owned());
-                        return;
-                    };
-                    let Ok(img_path) = resolve_asset_path(&media_root, &img_asset)
-                    else {
-                        send_media_error(&tx, "Путь к фото недоступен.".to_owned());
-                        return;
-                    };
-                    let audio_path = scene.audio_asset_id.and_then(|aid| {
-                        let asset = get_asset(&storage, aid).ok()??;
-                        resolve_asset_path(&media_root, &asset).ok()
-                    });
                     images.push(img_path);
-                    audios.push(audio_path);
-                    durations.push(scene.duration_ms);
+                    audios.push(vs.audio_path.clone());
+                    durations.push(timing.duration_ms);
                 }
-                let cues = cues_from_scenes(&bundle.scenes);
+                let cues = cues_from_scenes_with_timeline(&bundle.scenes, &timings);
                 let srt = render_srt(&cues);
                 let final_out = media_root
                     .join("renders")
-                    .join(format!("project-{}.mp4", bundle.project.id));
+                    .join(format!("project-{}-r{}.mp4", bundle.project.id, bundle.project.revision));
                 let plan = match prepare_storyboard_staging(
                     &media_root,
                     bundle.project.id,
@@ -7968,7 +11053,7 @@ impl HubNeuroApp {
                 ) {
                     Ok(p) => p,
                     Err(err) => {
-                        send_media_error(&tx, err.user_message_ru());
+                        send_media_error(&tx, op_key, err.user_message_ru());
                         return;
                     }
                 };
@@ -7982,12 +11067,13 @@ impl HubNeuroApp {
                 )
                 .await
                 {
-                    send_media_error(&tx, err.user_message_ru());
+                    send_media_error(&tx, op_key, err.user_message_ru());
                     return;
                 }
                 match finalize_render_output(&plan) {
                     Ok(out) => {
                         let _ = tx.send(BackendEvent::MediaTaskDone {
+                            op_key,
                             status: Ok(format!("Ролик MP4 готов: {}", out.display())),
                             quota: None,
                             recent_images: None,
@@ -7996,21 +11082,30 @@ impl HubNeuroApp {
                             active_project: None,
                             export_dir: None,
                             render_path: Some(out),
+                            offer_draft_export: false,
                         });
                     }
-                    Err(err) => send_media_error(&tx, err.user_message_ru()),
+                    Err(err) => send_media_error(&tx, op_key, err.user_message_ru()),
                 }
             });
         });
     }
 
-    fn studio_export_bundle(&mut self, cx: &mut Context<Self>) {
+    fn studio_export_bundle(&mut self, allow_incomplete: bool, cx: &mut Context<Self>) {
         if self.studio.busy {
             return;
         }
-        let Some(project_id) = self.studio.active_project.as_ref().map(|b| b.project.id) else {
+        let Some(bundle) = self.studio.active_project.as_ref() else {
             return;
         };
+        let project_id = bundle.project.id;
+        let project_rev = bundle.project.revision;
+        let op_key = self.next_studio_op_key(
+            Work::Export,
+            None,
+            Some((project_id, project_rev)),
+            if allow_incomplete { "export-draft" } else { "export-final" },
+        );
         let tx = self.event_tx.clone();
         self.studio.busy = true;
         self.studio.status = Some("Экспортирую комплект (PNG, MP3, SRT)…".to_owned());
@@ -8021,7 +11116,7 @@ impl HubNeuroApp {
             let storage = match Storage::open_default() {
                 Ok(s) => s,
                 Err(err) => {
-                    send_media_error(&tx, format!("Ошибка хранилища: {err}"));
+                    send_media_error(&tx, op_key, format!("Ошибка хранилища: {err}"));
                     return;
                 }
             };
@@ -8030,22 +11125,41 @@ impl HubNeuroApp {
                 None => {
                     send_media_error(
                         &tx,
+                        op_key,
                         "Не удалось определить каталог для сохранения медиа.".to_owned(),
                     );
                     return;
                 }
             };
+            let suffix = if allow_incomplete { "-draft" } else { "" };
             let export_dir = media_root
                 .join("exports")
-                .join(format!("project-{project_id}"));
-            match export_storyboard_bundle(&storage, &media_root, project_id, &export_dir) {
+                .join(format!("project-{project_id}-r{project_rev}{suffix}"));
+            match export_storyboard_bundle_checked(
+                &storage,
+                &media_root,
+                project_id,
+                &export_dir,
+                allow_incomplete,
+            ) {
                 Ok(report) => {
-                    let _ = tx.send(BackendEvent::MediaTaskDone {
-                        status: Ok(format!(
+                    let msg = if report.is_draft {
+                        format!(
+                            "Черновой комплект сохранён ({} ф., пропусков: {}): {}",
+                            report.files.len(),
+                            report.missing_items.len(),
+                            report.export_dir.display()
+                        )
+                    } else {
+                        format!(
                             "Комплект сохранён ({} ф.): {}",
                             report.files.len(),
                             report.export_dir.display()
-                        )),
+                        )
+                    };
+                    let _ = tx.send(BackendEvent::MediaTaskDone {
+                        op_key,
+                        status: Ok(msg),
                         quota: None,
                         recent_images: None,
                         recent_speech: None,
@@ -8053,14 +11167,30 @@ impl HubNeuroApp {
                         active_project: None,
                         export_dir: Some(report.export_dir),
                         render_path: None,
+                        offer_draft_export: false,
                     });
                 }
-                Err(err) => send_media_error(&tx, err.user_message_ru()),
+                Err(err) => {
+                    let _ = tx.send(BackendEvent::MediaTaskDone {
+                        op_key,
+                        status: Err(err.user_message_ru()),
+                        quota: None,
+                        recent_images: None,
+                        recent_speech: None,
+                        projects: None,
+                        active_project: None,
+                        export_dir: None,
+                        render_path: None,
+                        offer_draft_export: !allow_incomplete,
+                    });
+                }
             }
         });
     }
 
     fn studio_preview_edit(&mut self, cx: &mut Context<Self>) {
+        // Always invalidate any stale preview before validating new inputs.
+        self.studio.invalidate_edit_plan();
         let workspace = self.active_workspace.trim().to_owned();
         if workspace.is_empty() {
             self.studio.status = Some("Сначала выберите папку проекта слева.".to_owned());
@@ -8087,8 +11217,6 @@ impl HubNeuroApp {
             Err(msg) => {
                 self.studio.status = Some(msg);
                 self.studio.status_is_error = true;
-                self.studio.prepared_edit = None;
-                self.studio.edit_preview = None;
                 cx.notify();
                 return;
             }
@@ -8112,23 +11240,46 @@ impl HubNeuroApp {
                 return;
             }
         };
+        let Some(ffmpeg) = self.studio.ffmpeg_info.as_ref() else {
+            self.studio.status = Some("FFmpeg не найден.".to_owned());
+            self.studio.status_is_error = true;
+            cx.notify();
+            return;
+        };
         match prepare_edit_command(&jail, &media_root, &input, &op, None, None) {
             Ok(prepared) => {
-                self.studio.edit_preview = Some(format!(
-                    "Выходной файл: {}\nАргументы: ffmpeg {}",
-                    prepared.output_path.display(),
-                    prepared.args.join(" ")
-                ));
-                self.studio.prepared_edit = Some(prepared);
-                self.studio.status = Some(
-                    "План монтажа проверен. Исходный файл не изменится — нажмите «Запустить монтаж»."
-                        .to_owned(),
-                );
-                self.studio.status_is_error = false;
+                match compute_edit_fingerprint(
+                    &jail,
+                    &input,
+                    &op,
+                    &prepared,
+                    &ffmpeg.ffmpeg_path,
+                    self.studio.studio_epoch,
+                ) {
+                    Ok(stamp) => {
+                        self.studio.edit_preview = Some(format!(
+                            "Выходной файл: {}\nАргументы: ffmpeg {}",
+                            prepared.output_path.display(),
+                            prepared.args.join(" ")
+                        ));
+                        self.studio.prepared_edit = Some(prepared.clone());
+                        self.studio.checked_edit = Some(CheckedEdit {
+                            stamp,
+                            plan: prepared,
+                        });
+                        self.studio.status = Some(
+                            "План монтажа проверен. Исходный файл не изменится — нажмите «Запустить монтаж»."
+                                .to_owned(),
+                        );
+                        self.studio.status_is_error = false;
+                    }
+                    Err(err) => {
+                        self.studio.status = Some(err.user_message_ru());
+                        self.studio.status_is_error = true;
+                    }
+                }
             }
             Err(err) => {
-                self.studio.prepared_edit = None;
-                self.studio.edit_preview = None;
                 self.studio.status = Some(err.user_message_ru());
                 self.studio.status_is_error = true;
             }
@@ -8140,15 +11291,72 @@ impl HubNeuroApp {
         if self.studio.busy {
             return;
         }
-        let Some(prepared) = self.studio.prepared_edit.clone() else {
+        let Some(checked) = self.studio.checked_edit.take() else {
             return;
         };
+        self.studio.prepared_edit = None;
         let Some(ffmpeg) = self.studio.ffmpeg_info.clone() else {
             self.studio.status = Some("FFmpeg не найден.".to_owned());
             self.studio.status_is_error = true;
             cx.notify();
             return;
         };
+        let workspace = self.active_workspace.trim().to_owned();
+        let jail = match WorkspaceJail::new(&workspace) {
+            Ok(j) => j,
+            Err(err) => {
+                self.studio.status = Some(format!("Папка проекта недоступна: {err}"));
+                self.studio.status_is_error = true;
+                cx.notify();
+                return;
+            }
+        };
+        let input = self.studio_edit_input.read(cx).value().trim().to_owned();
+        let arg1 = self.studio_edit_arg1.read(cx).value().to_string();
+        let arg2 = self.studio_edit_arg2.read(cx).value().to_string();
+        let op = match parse_edit_op(
+            self.studio.edit_op_kind,
+            &arg1,
+            &arg2,
+            self.studio.edit_crop_aspect,
+        ) {
+            Ok(op) => op,
+            Err(msg) => {
+                self.studio.edit_preview = None;
+                self.studio.status = Some(msg);
+                self.studio.status_is_error = true;
+                cx.notify();
+                return;
+            }
+        };
+        let fresh = match compute_edit_fingerprint(
+            &jail,
+            &input,
+            &op,
+            &checked.plan,
+            &ffmpeg.ffmpeg_path,
+            self.studio.studio_epoch,
+        ) {
+            Ok(f) => f,
+            Err(err) => {
+                self.studio.edit_preview = None;
+                self.studio.status = Some(err.user_message_ru());
+                self.studio.status_is_error = true;
+                cx.notify();
+                return;
+            }
+        };
+        let prepared = match consume_edit(checked, &fresh) {
+            Ok(p) => p,
+            Err(err) => {
+                self.studio.edit_preview = None;
+                self.studio.status = Some(err.user_message_ru());
+                self.studio.status_is_error = true;
+                cx.notify();
+                return;
+            }
+        };
+        let op_key = self.next_studio_op_key(Work::Edit, None, None, &input);
         let tx = self.event_tx.clone();
         self.studio.busy = true;
         self.studio.status = Some("Выполняю локальный монтаж…".to_owned());
@@ -8162,7 +11370,7 @@ impl HubNeuroApp {
             {
                 Ok(rt) => rt,
                 Err(err) => {
-                    send_media_error(&tx, format!("Не удалось запустить задачу: {err}"));
+                    send_media_error(&tx, op_key, format!("Не удалось запустить задачу: {err}"));
                     return;
                 }
             };
@@ -8170,6 +11378,7 @@ impl HubNeuroApp {
                 match run_edit_command(&ffmpeg.ffmpeg_path, &prepared, None).await {
                     Ok(out) => {
                         let _ = tx.send(BackendEvent::MediaTaskDone {
+                            op_key,
                             status: Ok(format!("Монтаж готов: {}", out.display())),
                             quota: None,
                             recent_images: None,
@@ -8178,9 +11387,10 @@ impl HubNeuroApp {
                             active_project: None,
                             export_dir: None,
                             render_path: Some(out),
+                            offer_draft_export: false,
                         });
                     }
-                    Err(err) => send_media_error(&tx, err.user_message_ru()),
+                    Err(err) => send_media_error(&tx, op_key, err.user_message_ru()),
                 }
             });
         });
@@ -8286,6 +11496,26 @@ impl HubNeuroApp {
                     }
                 }
             }),
+            on_select_image_recipient: Box::new({
+                let view = view.clone();
+                move |recipient, _, cx| {
+                    if let Some(view) = view.upgrade() {
+                        view.update(cx, |this, cx| {
+                            this.studio_select_recipient(MediaKind::Image, recipient, cx);
+                        });
+                    }
+                }
+            }),
+            on_select_speech_recipient: Box::new({
+                let view = view.clone();
+                move |recipient, _, cx| {
+                    if let Some(view) = view.upgrade() {
+                        view.update(cx, |this, cx| {
+                            this.studio_select_recipient(MediaKind::Speech, recipient, cx);
+                        });
+                    }
+                }
+            }),
             on_improve_prompt: Box::new({
                 let view = view.clone();
                 move |_, cx| {
@@ -8318,11 +11548,38 @@ impl HubNeuroApp {
                     }
                 }
             }),
+            on_new_draft: Box::new({
+                let view = view.clone();
+                move |window, cx| {
+                    if let Some(view) = view.upgrade() {
+                        view.update(cx, |this, cx| this.studio_new_draft(window, cx));
+                    }
+                }
+            }),
             on_select_project: Box::new({
                 let view = view.clone();
                 move |pid, _, cx| {
                     if let Some(view) = view.upgrade() {
-                        view.update(cx, |this, cx| this.studio_select_project(pid, cx));
+                        view.update(cx, |this, cx| {
+                            if this.studio.active_project.is_some() && this.studio.dirty_scene {
+                                this.studio.pending_nav_confirm =
+                                    Some(PendingStudioNav::SelectProject(pid));
+                                cx.notify();
+                            } else {
+                                this.studio_select_project(pid, cx);
+                            }
+                        });
+                    }
+                }
+            }),
+            on_project_page: Box::new({
+                let view = view.clone();
+                move |page, _, cx| {
+                    if let Some(view) = view.upgrade() {
+                        view.update(cx, |this, cx| {
+                            this.studio.project_page = page;
+                            cx.notify();
+                        });
                     }
                 }
             }),
@@ -8331,6 +11588,13 @@ impl HubNeuroApp {
                 move |idx, window, cx| {
                     if let Some(view) = view.upgrade() {
                         view.update(cx, |this, cx| {
+                            if this.studio.active_project.is_some() && this.studio.dirty_scene {
+                                this.studio.pending_nav_confirm =
+                                    Some(PendingStudioNav::SelectScene(idx));
+                                cx.notify();
+                                return;
+                            }
+                            this.studio_flush_draft_scene(cx);
                             this.studio.editing_scene_idx = idx;
                             this.studio_sync_scene_inputs(window, cx);
                             cx.notify();
@@ -8343,8 +11607,12 @@ impl HubNeuroApp {
                 move |window, cx| {
                     if let Some(view) = view.upgrade() {
                         view.update(cx, |this, cx| {
+                            this.studio_flush_draft_scene(cx);
                             if this.studio.draft_scenes.len() < MAX_STORYBOARD_SCENES {
                                 let num = this.studio.draft_scenes.len() + 1;
+                                let next_id = this.studio.next_draft_scene_id;
+                                this.studio.next_draft_scene_id = next_id.wrapping_add(1);
+                                this.studio.draft_scene_ids.push(next_id);
                                 this.studio.draft_scenes.push(NewMediaScene {
                                     prompt: format!(
                                         "Сцена {num}: чистая композиция, мягкий свет, фокус на главном объекте"
@@ -8369,6 +11637,50 @@ impl HubNeuroApp {
                     }
                 }
             }),
+            on_confirm_nav_save: Box::new({
+                let view = view.clone();
+                move |_, cx| {
+                    if let Some(view) = view.upgrade() {
+                        view.update(cx, |this, cx| {
+                            this.studio.pending_nav_confirm = None;
+                            this.studio_save_scene(cx);
+                        });
+                    }
+                }
+            }),
+            on_confirm_nav_discard: Box::new({
+                let view = view.clone();
+                move |window, cx| {
+                    if let Some(view) = view.upgrade() {
+                        view.update(cx, |this, cx| {
+                            let pending = this.studio.pending_nav_confirm.take();
+                            this.studio.dirty_scene = false;
+                            match pending {
+                                Some(PendingStudioNav::SelectScene(idx)) => {
+                                    this.studio.editing_scene_idx = idx;
+                                    this.studio_sync_scene_inputs(window, cx);
+                                }
+                                Some(PendingStudioNav::SelectProject(pid)) => {
+                                    this.studio_select_project(pid, cx);
+                                }
+                                None => {}
+                            }
+                            cx.notify();
+                        });
+                    }
+                }
+            }),
+            on_cancel_nav: Box::new({
+                let view = view.clone();
+                move |_, cx| {
+                    if let Some(view) = view.upgrade() {
+                        view.update(cx, |this, cx| {
+                            this.studio.pending_nav_confirm = None;
+                            cx.notify();
+                        });
+                    }
+                }
+            }),
             on_generate_missing_scenes: Box::new({
                 let view = view.clone();
                 move |_, cx| {
@@ -8382,7 +11694,8 @@ impl HubNeuroApp {
                 move |sid, _, cx| {
                     if let Some(view) = view.upgrade() {
                         view.update(cx, |this, cx| {
-                            this.studio_regenerate_scene_slot(sid, true, cx)
+                            this.studio.pending_unbind = Some((sid, Slot::Image));
+                            cx.notify();
                         });
                     }
                 }
@@ -8392,7 +11705,35 @@ impl HubNeuroApp {
                 move |sid, _, cx| {
                     if let Some(view) = view.upgrade() {
                         view.update(cx, |this, cx| {
-                            this.studio_regenerate_scene_slot(sid, false, cx)
+                            this.studio.pending_unbind = Some((sid, Slot::Speech));
+                            cx.notify();
+                        });
+                    }
+                }
+            }),
+            on_confirm_unbind: Box::new({
+                let view = view.clone();
+                move |_, cx| {
+                    if let Some(view) = view.upgrade() {
+                        view.update(cx, |this, cx| {
+                            if let Some((sid, slot)) = this.studio.pending_unbind.take() {
+                                this.studio_regenerate_scene_slot(
+                                    sid,
+                                    slot == Slot::Image,
+                                    cx,
+                                );
+                            }
+                        });
+                    }
+                }
+            }),
+            on_cancel_unbind: Box::new({
+                let view = view.clone();
+                move |_, cx| {
+                    if let Some(view) = view.upgrade() {
+                        view.update(cx, |this, cx| {
+                            this.studio.pending_unbind = None;
+                            cx.notify();
                         });
                     }
                 }
@@ -8409,7 +11750,15 @@ impl HubNeuroApp {
                 let view = view.clone();
                 move |_, cx| {
                     if let Some(view) = view.upgrade() {
-                        view.update(cx, |this, cx| this.studio_export_bundle(cx));
+                        view.update(cx, |this, cx| this.studio_export_bundle(false, cx));
+                    }
+                }
+            }),
+            on_export_draft_bundle: Box::new({
+                let view = view.clone();
+                move |_, cx| {
+                    if let Some(view) = view.upgrade() {
+                        view.update(cx, |this, cx| this.studio_export_bundle(true, cx));
                     }
                 }
             }),
@@ -8419,8 +11768,7 @@ impl HubNeuroApp {
                     if let Some(view) = view.upgrade() {
                         view.update(cx, |this, cx| {
                             this.studio.edit_op_kind = kind;
-                            this.studio.prepared_edit = None;
-                            this.studio.edit_preview = None;
+                            this.studio.invalidate_edit_plan();
                             cx.notify();
                         });
                     }
@@ -8432,8 +11780,7 @@ impl HubNeuroApp {
                     if let Some(view) = view.upgrade() {
                         view.update(cx, |this, cx| {
                             this.studio.edit_crop_aspect = aspect;
-                            this.studio.prepared_edit = None;
-                            this.studio.edit_preview = None;
+                            this.studio.invalidate_edit_plan();
                             cx.notify();
                         });
                     }
@@ -8493,8 +11840,9 @@ impl HubNeuroApp {
     }
 }
 
-fn send_media_error(tx: &Sender<BackendEvent>, message: String) {
+fn send_media_error(tx: &Sender<BackendEvent>, op_key: OpKey, message: String) {
     let _ = tx.send(BackendEvent::MediaTaskDone {
+        op_key,
         status: Err(message),
         quota: None,
         recent_images: None,
@@ -8503,6 +11851,7 @@ fn send_media_error(tx: &Sender<BackendEvent>, message: String) {
         active_project: None,
         export_dir: None,
         render_path: None,
+        offer_draft_export: false,
     });
 }
 
@@ -8565,10 +11914,182 @@ impl Render for HubNeuroApp {
                 )
                 .into_any_element(),
         };
+        let update_banner = self.update_available.clone().map(|available| {
+            let download_view = cx.entity().downgrade();
+            let later_view = cx.entity().downgrade();
+            let version = available.version.clone();
+            let version_for_later = available.version.clone();
+            let install_label = available.install_kind.label_ru();
+            let subtitle = match available.artifact_filename.as_deref() {
+                Some(filename) => format!(
+                    "Откроется официальная страница загрузки ({filename}). Сверьте хэш файла по SHA256SUMS.txt."
+                ),
+                None => {
+                    "Откроется официальная страница загрузки. Сверьте хэш файла по SHA256SUMS.txt."
+                        .to_owned()
+                }
+            };
+            let download_url = available.downloads_url.clone();
+            h_flex()
+                .w_full()
+                .px(px(16.))
+                .py(px(10.))
+                .items_center()
+                .justify_between()
+                .gap(px(12.))
+                .bg(theme::bg_elevated())
+                .border_b_1()
+                .border_color(theme::accent())
+                .child(
+                    v_flex()
+                        .min_w_0()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_medium()
+                                .text_color(theme::text_primary())
+                                .child(SharedString::from(format!(
+                                    "Доступна версия {version} ({install_label})"
+                                ))),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::text_muted())
+                                .child(SharedString::from(subtitle)),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            Button::new("update-download")
+                                .primary()
+                                .label("Открыть страницу загрузки")
+                                .on_click(move |_, _, cx| {
+                                    if let Some(view) = download_view.upgrade() {
+                                        view.update(cx, |this, cx| {
+                                            if let Err(err) = open_trusted_update_url(&download_url) {
+                                                this.set_status(err, true, cx);
+                                            }
+                                        });
+                                    }
+                                }),
+                        )
+                        .child(
+                            Button::new("update-later")
+                                .outline()
+                                .label("Позже")
+                                .on_click(move |_, _, cx| {
+                                    if let Some(view) = later_view.upgrade() {
+                                        view.update(cx, |this, cx| {
+                                            this.dismiss_update_available(&version_for_later, cx);
+                                        });
+                                    }
+                                }),
+                        ),
+                )
+                .into_any_element()
+        });
+        let main_pane = v_flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .when_some(update_banner, |this, banner| this.child(banner))
+            .child(main_pane)
+            .into_any_element();
 
         let key_view = cx.entity().downgrade();
+        let modal_overlay = self.active_modal.clone().map(|modal| {
+            let modal_view = cx.entity().downgrade();
+            match modal {
+                AppModal::Delete {
+                    session_id,
+                    title,
+                    epoch,
+                } => {
+                    let cancel_view = modal_view.clone();
+                    let confirm_view = modal_view;
+                    let disable_confirm = self.is_busy() || self.workspace_epoch != epoch;
+                    div()
+                        .id("modal-delete-backdrop")
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full()
+                        .bg(gpui::hsla(0.0, 0.0, 0.0, 0.58))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            v_flex()
+                                .id("modal-delete-dialog")
+                                .w(px(420.))
+                                .p(px(20.))
+                                .gap(px(12.))
+                                .rounded(px(12.))
+                                .bg(theme::bg_popover())
+                                .border_1()
+                                .border_color(theme::border_strong())
+                                .child(
+                                    div()
+                                        .text_base()
+                                        .font_semibold()
+                                        .text_color(theme::text_primary())
+                                        .child(SharedString::from(format!("Удалить чат «{title}»?"))),
+                                )
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(theme::text_muted())
+                                        .child("История сообщений и точки отката этого чата будут удалены из приложения. Файлы в вашей рабочей папке останутся нетронутыми."),
+                                )
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .justify_end()
+                                        .gap(px(8.))
+                                        .child(
+                                            Button::new("modal-delete-cancel")
+                                                .primary()
+                                                .label("Отмена")
+                                                .on_click(move |_, _, cx| {
+                                                    if let Some(view) = cancel_view.upgrade() {
+                                                        view.update(cx, |this, cx| {
+                                                            this.active_modal = None;
+                                                            cx.notify();
+                                                        });
+                                                    }
+                                                }),
+                                        )
+                                        .child(
+                                            Button::new("modal-delete-confirm")
+                                                .outline()
+                                                .label("Удалить чат")
+                                                .disabled(disable_confirm)
+                                                .on_click(move |_, _, cx| {
+                                                    if let Some(view) = confirm_view.upgrade() {
+                                                        view.update(cx, |this, cx| {
+                                                            this.delete_session(
+                                                                session_id,
+                                                                epoch,
+                                                                cx,
+                                                            );
+                                                        });
+                                                    }
+                                                }),
+                                        ),
+                                ),
+                        )
+                }
+            }
+        });
+
         h_flex()
             .id("hubneuro-root")
+            .relative()
             .size_full()
             .items_stretch()
             .bg(theme::bg_canvas())
@@ -8584,8 +12105,22 @@ impl Render for HubNeuroApp {
                     match shortcut {
                         AppShortcut::StopGeneration => {
                             view.update(cx, |this, cx| {
-                                if this.streaming {
-                                    this.stop_generation(cx);
+                                match resolve_escape_action(
+                                    this.active_modal.is_some(),
+                                    this.pending_approval.is_some(),
+                                    this.streaming,
+                                ) {
+                                    EscapeAction::CloseModal => {
+                                        this.active_modal = None;
+                                        cx.notify();
+                                    }
+                                    EscapeAction::DenyApproval => {
+                                        this.resolve_approval(ApprovalChoice::Deny, cx);
+                                    }
+                                    EscapeAction::StopGeneration => {
+                                        this.stop_generation(cx);
+                                    }
+                                    EscapeAction::None => {}
                                 }
                             });
                         }
@@ -8606,6 +12141,7 @@ impl Render for HubNeuroApp {
             })
             .when(self.sidebar_open, |this| this.child(self.render_sidebar(cx)))
             .child(main_pane)
+            .when_some(modal_overlay, |this, overlay| this.child(overlay))
             .into_any_element()
     }
 }
@@ -8855,15 +12391,6 @@ fn spawn_event_pump(cx: &mut Context<HubNeuroApp>, receiver: Receiver<BackendEve
                     let mut changed = !events.is_empty();
                     for event in events {
                         match event {
-                            BackendEvent::SupportDiagnosticsReady(report) => {
-                                app.copy_diagnostics_busy = false;
-                                cx.write_to_clipboard(ClipboardItem::new_string(report));
-                                app.status = Some(
-                                    "Диагностика скопирована (без ключей и паролей). Можно отправить в чат поддержки."
-                                        .to_owned(),
-                                );
-                                app.status_is_error = false;
-                            }
                             BackendEvent::ModelsChecked {
                                 config,
                                 result,
@@ -8914,6 +12441,62 @@ fn spawn_event_pump(cx: &mut Context<HubNeuroApp>, receiver: Receiver<BackendEve
     .detach();
 }
 
+static NEXT_APP_TURN_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_app_turn_id() -> TurnId {
+    TurnId(NEXT_APP_TURN_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+}
+
+fn map_coordinated_outcome(
+    coordinated: hubneuro_core::TurnOutcome,
+    saved_assistant_id: Option<i64>,
+) -> TurnOutcome {
+    let hubneuro_core::TurnOutcome {
+        exit,
+        checkpoints,
+        unconfirmed_writes,
+        ..
+    } = coordinated;
+    let mut merged = checkpoints;
+    for (cp_id, _) in &unconfirmed_writes {
+        if !merged.contains(cp_id) {
+            merged.push(*cp_id);
+        }
+    }
+    match exit.transport {
+        TransportEnd::Completed => {
+            if let Some((used_tokens, limit_tokens)) = exit.budget_reached {
+                TurnOutcome::BudgetReached {
+                    used_tokens,
+                    limit_tokens,
+                    checkpoint_ids: merged,
+                }
+            } else {
+                TurnOutcome::Done {
+                    checkpoint_ids: merged,
+                    stop_reason: exit.reason.unwrap_or(TurnStopReason::EndTurn),
+                    assistant_message_id: exit.assistant_message_id.or(saved_assistant_id),
+                }
+            }
+        }
+        TransportEnd::Cancelled => TurnOutcome::Cancelled,
+        TransportEnd::RemoteFailed => match exit.error {
+            Some(err) => TurnOutcome::Failed(err),
+            None => TurnOutcome::SetupFailed(
+                exit.message
+                    .unwrap_or_else(|| "Внешний движок завершился с ошибкой.".to_owned()),
+            ),
+        },
+        TransportEnd::PrematureEof
+        | TransportEnd::TimedOut
+        | TransportEnd::SetupFailed
+        | TransportEnd::ProtocolFailed => TurnOutcome::SetupFailed(
+            exit.message
+                .unwrap_or_else(|| hubneuro_core::PREMATURE_EOF_MESSAGE_RU.to_owned()),
+        ),
+    }
+}
+
 fn run_agent_turn_worker(turn: WorkerTurn) {
     let WorkerTurn {
         config,
@@ -8927,10 +12510,13 @@ fn run_agent_turn_worker(turn: WorkerTurn) {
         is_hubneuro,
         model,
         mut grants,
+        grants_epoch,
         force_write_tools,
         forced_skill_id,
+        disabled_skill_ids,
         external_manifest,
         cancellation,
+        diag,
         sender,
     } = turn;
 
@@ -8943,6 +12529,7 @@ fn run_agent_turn_worker(turn: WorkerTurn) {
             send_turn_finished(
                 &sender,
                 session_id,
+                grants_epoch,
                 grants,
                 TurnOutcome::SetupFailed(format!(
                     "Не удалось запустить фоновую задачу: {err}"
@@ -8959,6 +12546,7 @@ fn run_agent_turn_worker(turn: WorkerTurn) {
                 send_turn_finished(
                     &sender,
                     session_id,
+                    grants_epoch,
                     grants,
                     TurnOutcome::SetupFailed(format!("Не удалось открыть историю: {err}")),
                 );
@@ -8972,6 +12560,7 @@ fn run_agent_turn_worker(turn: WorkerTurn) {
                     send_turn_finished(
                         &sender,
                         session_id,
+                        grants_epoch,
                         grants,
                         TurnOutcome::SetupFailed(format!("Папка проекта недоступна: {err}")),
                     );
@@ -8982,12 +12571,41 @@ fn run_agent_turn_worker(turn: WorkerTurn) {
         };
 
         if let Some(manifest) = external_manifest {
+            if let Some(forced_id) = forced_skill_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+            {
+                let omitted = Omitted {
+                    id: forced_id.to_owned(),
+                    reason: Skip::UnsupportedRuntime,
+                };
+                let _ = sender.send(BackendEvent::SkillsApplied {
+                    items: Vec::new(),
+                    skipped: vec![omitted.clone()],
+                    total_chars: 0,
+                });
+                send_turn_finished(
+                    &sender,
+                    session_id,
+                    grants_epoch,
+                    grants,
+                    TurnOutcome::SetupFailed(format!(
+                        "Навык пропущен ({})",
+                        omitted.reason.label_ru()
+                    )),
+                );
+                return;
+            }
             let outcome = run_external_runtime_turn(
                 &config,
                 &storage,
                 jail.as_ref(),
                 workspace.as_deref(),
                 session_id,
+                profile,
+                &model,
+                &mut grants,
                 &prompt,
                 budget,
                 &manifest,
@@ -8995,22 +12613,35 @@ fn run_agent_turn_worker(turn: WorkerTurn) {
                 &sender,
             )
             .await;
-            send_turn_finished(&sender, session_id, grants, outcome);
+            send_turn_finished(&sender, session_id, grants_epoch, grants, outcome);
             return;
         }
 
         let client = match GatewayClient::from_config(&config) {
-            Ok(client) => client,
+            Ok(client) => client.with_diagnostics(diag.clone()),
             Err(err) => {
-                send_turn_finished(&sender, session_id, grants, TurnOutcome::Failed(err));
+                send_turn_finished(
+                    &sender,
+                    session_id,
+                    grants_epoch,
+                    grants,
+                    TurnOutcome::Failed(err),
+                );
                 return;
             }
         };
 
-        let (events_tx, events_rx) = tokio::sync::mpsc::channel::<AgentEvent>(64);
-        let forward = spawn_event_forwarder(events_rx, sender.clone());
+        let (events_tx, events_rx) = tokio::sync::mpsc::channel::<TurnEvent>(64);
+        let forward = spawn_turn_event_forwarder(events_rx, sender.clone());
 
-        let result = {
+        let turn_id = next_app_turn_id();
+        let initial_budgets = std::sync::Arc::new(TurnBudgets::from_turn_limit(
+            budget.max_turn_tokens(),
+        ));
+        let attempts = std::sync::Arc::new(std::sync::Mutex::new(AttemptTree::new(
+            tokio::time::Instant::now() + Duration::from_secs(300),
+        )));
+        let coordinated = {
             let ctx = AgentContext {
                 client: &client,
                 storage: &storage,
@@ -9030,45 +12661,51 @@ fn run_agent_turn_worker(turn: WorkerTurn) {
                 verify_after_edits: true,
                 force_write_tools,
                 forced_skill_id,
+                disabled_skill_ids,
+                budgets: Some(std::sync::Arc::clone(&initial_budgets)),
+                attempts: Some(std::sync::Arc::clone(&attempts)),
+                root_turn: turn_id.0,
+                diag: Some(diag),
             };
-            run_agent_turn_with_options(ctx, &prompt, options, events_tx).await
+            let input = hubneuro_core::RuntimeInput {
+                id: turn_id,
+                ctx,
+                prompt: &prompt,
+                options,
+                budgets: initial_budgets,
+                attempts,
+            };
+            let engine = NativeCoreEngine::new();
+            coordinate(&engine, input, events_tx).await
         };
-        let (captured, _) = forward.await.ok().unwrap_or((None, String::new()));
-        let outcome = match captured {
-            Some(outcome) => outcome,
-            None => match result {
-                Ok(()) => TurnOutcome::Done {
-                    checkpoint_ids: Vec::new(),
-                    stop_reason: TurnStopReason::EndTurn,
-                    assistant_message_id: None,
-                },
-                Err(err) => TurnOutcome::Failed(err),
-            },
-        };
-        send_turn_finished(&sender, session_id, grants, outcome);
+        let _ = forward.await;
+        let outcome = map_coordinated_outcome(coordinated, None);
+        send_turn_finished(&sender, session_id, grants_epoch, grants, outcome);
     });
 }
 
-fn spawn_event_forwarder(
-    mut events_rx: tokio::sync::mpsc::Receiver<AgentEvent>,
+type ForwardedTurn = (String, Vec<(i64, String)>);
+
+fn spawn_turn_event_forwarder(
+    mut events_rx: tokio::sync::mpsc::Receiver<TurnEvent>,
     ui_tx: Sender<BackendEvent>,
-) -> tokio::task::JoinHandle<(Option<TurnOutcome>, String)> {
+) -> tokio::task::JoinHandle<ForwardedTurn> {
     tokio::task::spawn_local(async move {
-        let mut terminal: Option<TurnOutcome> = None;
         let mut collected_text = String::new();
-        while let Some(event) = events_rx.recv().await {
-            match event {
-                AgentEvent::QuotaHeaders(headers) => {
+        let mut unconfirmed: Vec<(i64, String)> = Vec::new();
+        while let Some(turn_event) = events_rx.recv().await {
+            match turn_event.event {
+                EngineEvent::QuotaHeaders(headers) => {
                     if ui_tx.send(BackendEvent::QuotaHeaders(headers)).is_err() {
                         break;
                     }
                 }
-                AgentEvent::ResponseModel(model) => {
+                EngineEvent::ResponseModel(model) => {
                     if ui_tx.send(BackendEvent::ResponseModel(model)).is_err() {
                         break;
                     }
                 }
-                AgentEvent::PolicyAdjusted {
+                EngineEvent::PolicyAdjusted {
                     zone,
                     effective_model,
                     message,
@@ -9084,13 +12721,13 @@ fn spawn_event_forwarder(
                         break;
                     }
                 }
-                AgentEvent::TextDelta(text) => {
+                EngineEvent::TextDelta(text) => {
                     collected_text.push_str(&text);
                     if ui_tx.send(BackendEvent::Delta(text)).is_err() {
                         break;
                     }
                 }
-                AgentEvent::ToolCallStarted {
+                EngineEvent::ToolCallStarted {
                     step_id,
                     tool_name,
                     kind,
@@ -9118,7 +12755,7 @@ fn spawn_event_forwarder(
                         break;
                     }
                 }
-                AgentEvent::ApprovalRequired {
+                EngineEvent::ApprovalRequired {
                     call_id,
                     tool_name,
                     request,
@@ -9137,7 +12774,33 @@ fn spawn_event_forwarder(
                         break;
                     }
                 }
-                AgentEvent::ToolCompleted {
+                EngineEvent::ApprovalPrompt {
+                    call_id,
+                    tool_name,
+                    view,
+                    diff,
+                    reply,
+                    ..
+                } => {
+                    if ui_tx
+                        .send(BackendEvent::ApprovalPrompt {
+                            call_id,
+                            tool_name,
+                            view,
+                            diff,
+                            reply,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                EngineEvent::ProcessStarted { .. } => {
+                    if ui_tx.send(BackendEvent::ProcessStarted).is_err() {
+                        break;
+                    }
+                }
+                EngineEvent::ToolCompleted {
                     step_id,
                     tool_name,
                     status,
@@ -9157,12 +12820,12 @@ fn spawn_event_forwarder(
                         break;
                     }
                 }
-                AgentEvent::PlanUpdated { entries } => {
+                EngineEvent::PlanUpdated { entries } => {
                     if ui_tx.send(BackendEvent::PlanUpdated(entries)).is_err() {
                         break;
                     }
                 }
-                AgentEvent::TaskStatusChanged {
+                EngineEvent::TaskStatusChanged {
                     phase,
                     status,
                     change_set_id,
@@ -9182,23 +12845,61 @@ fn spawn_event_forwarder(
                         break;
                     }
                 }
-                AgentEvent::Usage(usage) => {
+                EngineEvent::WriteUnconfirmed {
+                    checkpoint_id,
+                    change_set_id,
+                } => {
+                    unconfirmed.push((checkpoint_id, change_set_id.clone()));
+                    if ui_tx
+                        .send(BackendEvent::WriteUnconfirmed {
+                            checkpoint_id,
+                            change_set_id,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                EngineEvent::SkillsApplied {
+                    items,
+                    skipped,
+                    total_chars,
+                } => {
+                    if ui_tx
+                        .send(BackendEvent::SkillsApplied {
+                            items,
+                            skipped,
+                            total_chars,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                EngineEvent::Waiting { step, elapsed_secs } => {
+                    if ui_tx
+                        .send(BackendEvent::Waiting { step, elapsed_secs })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                EngineEvent::ProgressResumed { step } => {
+                    if ui_tx.send(BackendEvent::ProgressResumed { step }).is_err() {
+                        break;
+                    }
+                }
+                EngineEvent::Usage(usage) => {
                     if ui_tx.send(BackendEvent::Usage(usage)).is_err() {
                         break;
                     }
                 }
-                AgentEvent::BudgetReached {
-                    used_tokens,
-                    limit_tokens,
-                    checkpoint_ids,
-                } => {
-                    terminal = Some(TurnOutcome::BudgetReached {
-                        used_tokens,
-                        limit_tokens,
-                        checkpoint_ids,
-                    });
+                EngineEvent::UsageReceipt(receipt) => {
+                    if ui_tx.send(BackendEvent::UsageReceipt(receipt)).is_err() {
+                        break;
+                    }
                 }
-                AgentEvent::ToolDenied {
+                EngineEvent::ToolDenied {
                     step_id,
                     tool_name,
                     reason,
@@ -9213,27 +12914,9 @@ fn spawn_event_forwarder(
                         break;
                     }
                 }
-                AgentEvent::Done {
-                    checkpoint_ids,
-                    stop_reason,
-                    assistant_message_id,
-                    ..
-                } => {
-                    terminal = Some(TurnOutcome::Done {
-                        checkpoint_ids,
-                        stop_reason,
-                        assistant_message_id,
-                    });
-                }
-                AgentEvent::Error(err) => {
-                    terminal = Some(TurnOutcome::Failed(err));
-                }
-                AgentEvent::Cancelled => {
-                    terminal = Some(TurnOutcome::Cancelled);
-                }
             }
         }
-        (terminal, collected_text)
+        (collected_text, unconfirmed)
     })
 }
 
@@ -9244,6 +12927,9 @@ async fn run_external_runtime_turn(
     jail: Option<&WorkspaceJail>,
     workspace: Option<&std::path::Path>,
     session_id: i64,
+    profile: Profile,
+    model: &str,
+    grants: &mut SessionGrants,
     prompt: &str,
     budget: TokenBudget,
     manifest: &RuntimeManifest,
@@ -9255,10 +12941,11 @@ async fn run_external_runtime_turn(
         Err(err) => return TurnOutcome::SetupFailed(err.user_message_ru()),
     };
 
-    let cwd = workspace
-        .map(PathBuf::from)
-        .or_else(|| std::env::current_dir().ok())
-        .unwrap_or_else(|| PathBuf::from("."));
+    let Some(cwd) = workspace.map(PathBuf::from) else {
+        return TurnOutcome::SetupFailed(
+            "Выберите папку проекта перед запуском внешнего движка.".to_owned(),
+        );
+    };
     let runtimes_dir = default_runtimes_dir().unwrap_or_else(|| cwd.clone());
     let mut env_cfg = ProcessEnvConfig {
         profile_mode: manifest.profile,
@@ -9267,15 +12954,22 @@ async fn run_external_runtime_turn(
         proxy_token: None,
     };
 
-    let proxy_handle = if manifest.gateway == GatewayMode::LocalProxy {
-        let ledger = budget
-            .max_turn_tokens()
-            .map(|limit| UsageLedger::new(limit as u64));
+    let budgets = std::sync::Arc::new(TurnBudgets::from_turn_limit(budget.max_turn_tokens()));
+    if !budgets.has_token_guarantee() {
+        let _ = sender.send(BackendEvent::PolicyAdjusted {
+            zone: QuotaZone::Unknown,
+            effective_model: model.to_owned(),
+            message: BUDGET_UNAVAILABLE_MESSAGE_RU.to_owned(),
+        });
+    }
+
+    let uses_proxy = manifest.gateway == GatewayMode::LocalProxy;
+    let proxy_handle = if uses_proxy {
         let proxy_cfg = GatewayProxyConfig {
             upstream_base_url: config.api_base_url.clone(),
             api_key: config.api_key.clone(),
             one_time_token: false,
-            ledger,
+            ledger: budgets.tokens.clone(),
             allow_insecure_upstream_for_test: false,
         };
         match GatewayProxy::start(proxy_cfg, cancellation.clone()).await {
@@ -9291,34 +12985,157 @@ async fn run_external_runtime_turn(
 
     let _ = storage.add_message(session_id, "user", prompt);
 
-    let (events_tx, events_rx) = tokio::sync::mpsc::channel::<AgentEvent>(64);
-    let forward = spawn_event_forwarder(events_rx, sender.clone());
+    let (events_tx, events_rx) = tokio::sync::mpsc::channel::<TurnEvent>(64);
+    let forward = spawn_turn_event_forwarder(events_rx, sender.clone());
 
-    let run_result: Result<Vec<i64>, ExternalRuntimeError> = match manifest.protocol {
-        RuntimeProtocol::AcpStdio => {
-            let lock_dir = PerFolderWriteLock::effective_lock_dir();
-            let host = AcpHostContext {
-                jail,
-                storage: Some(storage),
-                write_lock: Some(PerFolderWriteLock::shared()),
-                lock_dir: Some(lock_dir.as_path()),
-                session_id,
-                capabilities: manifest.capabilities,
-                cancellation: Some(cancellation),
-            };
-            run_acp_turn(verified, manifest, &cwd, &env_cfg, prompt, host, events_tx).await
+    let turn_id = next_app_turn_id();
+    let coordinated = if let Ok(client) = GatewayClient::from_config(config) {
+        let attempts = std::sync::Arc::new(std::sync::Mutex::new(AttemptTree::new(
+            tokio::time::Instant::now() + Duration::from_secs(300),
+        )));
+        let ctx = AgentContext {
+            client: &client,
+            storage,
+            jail,
+            session_id,
+            profile,
+            model,
+            grants,
+            cancellation: Some(cancellation.clone()),
+        };
+        let options = TurnOptions {
+            budget,
+            budgets: Some(std::sync::Arc::clone(&budgets)),
+            root_turn: turn_id.0,
+            ..TurnOptions::default()
+        };
+        let input = hubneuro_core::RuntimeInput {
+            id: turn_id,
+            ctx,
+            prompt,
+            options,
+            budgets: std::sync::Arc::clone(&budgets),
+            attempts,
+        };
+        match manifest.protocol {
+            RuntimeProtocol::AcpStdio => {
+                let engine = AcpEngine::new(
+                    verified,
+                    manifest.clone(),
+                    cwd,
+                    env_cfg,
+                    uses_proxy,
+                    None,
+                );
+                coordinate(&engine, input, events_tx).await
+            }
+            RuntimeProtocol::JsonRpcStdio | RuntimeProtocol::NdjsonOneShot => {
+                let engine = ExternalCliEngine::new(
+                    verified,
+                    manifest.clone(),
+                    cwd,
+                    env_cfg,
+                    uses_proxy,
+                );
+                coordinate(&engine, input, events_tx).await
+            }
         }
-        RuntimeProtocol::JsonRpcStdio | RuntimeProtocol::NdjsonOneShot => {
-            match CliRuntimeAdapter::new(manifest.clone()) {
-                Ok(adapter) => adapter
-                    .run_prompt(verified, &cwd, &env_cfg, prompt, Some(cancellation), events_tx)
+    } else {
+        // External-only run without a configured gateway key still passes through the
+        // exact same single-terminal bridge and exit reconciliation.
+        let (agent_tx, agent_rx) = tokio::sync::mpsc::channel::<AgentEvent>(64);
+        let (eng_tx, mut eng_rx) = tokio::sync::mpsc::channel::<EngineEvent>(64);
+        let fwd_ui = events_tx;
+        let relay = tokio::task::spawn_local(async move {
+            let mut seq = 0u64;
+            while let Some(event) = eng_rx.recv().await {
+                seq = seq.saturating_add(1);
+                if fwd_ui
+                    .send(TurnEvent {
+                        turn_id,
+                        seq,
+                        event,
+                    })
                     .await
-                    .map(|()| Vec::new()),
-                Err(err) => {
-                    drop(events_tx);
-                    Err(err)
+                    .is_err()
+                {
+                    break;
                 }
             }
+        });
+        let engine_id = match manifest.protocol {
+            RuntimeProtocol::AcpStdio => hubneuro_core::RuntimeId::Acp,
+            RuntimeProtocol::JsonRpcStdio | RuntimeProtocol::NdjsonOneShot => {
+                hubneuro_core::RuntimeId::ExternalCli
+            }
+        };
+        let exit = match manifest.protocol {
+            RuntimeProtocol::AcpStdio => {
+                let lock_dir = PerFolderWriteLock::effective_lock_dir();
+                let host = AcpHostContext {
+                    jail,
+                    storage: Some(storage),
+                    write_lock: Some(PerFolderWriteLock::shared()),
+                    lock_dir: Some(lock_dir.as_path()),
+                    session_id,
+                    capabilities: manifest.capabilities,
+                    cancellation: Some(cancellation),
+                    approval_timeout: None,
+                };
+                let fut = run_acp_turn(verified, manifest, &cwd, &env_cfg, prompt, host, agent_tx);
+                run_agent_future_with_bridge(fut, agent_rx, eng_tx, reconcile_external_exit).await
+            }
+            RuntimeProtocol::JsonRpcStdio | RuntimeProtocol::NdjsonOneShot => {
+                match CliRuntimeAdapter::new(manifest.clone()) {
+                    Ok(adapter) => {
+                        let fut = async {
+                            adapter
+                                .run_prompt(
+                                    verified,
+                                    &cwd,
+                                    &env_cfg,
+                                    prompt,
+                                    Some(cancellation),
+                                    agent_tx,
+                                )
+                                .await
+                                .map(|()| Vec::new())
+                        };
+                        run_agent_future_with_bridge(fut, agent_rx, eng_tx, reconcile_external_exit)
+                            .await
+                    }
+                    Err(err) => {
+                        drop(agent_tx);
+                        drop(eng_tx);
+                        hubneuro_core::EngineExit::setup_failed(err.user_message_ru())
+                    }
+                }
+            }
+        };
+        let _ = relay.await;
+        hubneuro_core::TurnOutcome {
+            id: turn_id,
+            engine: engine_id,
+            status: if exit.transport == TransportEnd::Completed {
+                if exit.checkpoints.is_empty() {
+                    CompletionStatus::Answered
+                } else {
+                    CompletionStatus::ChangedUnverified
+                }
+            } else if exit.transport == TransportEnd::Cancelled {
+                CompletionStatus::Cancelled
+            } else {
+                CompletionStatus::Failed
+            },
+            checkpoints: exit.checkpoints.clone(),
+            verification: None,
+            usage: hubneuro_core::UsageSummary {
+                budget_guaranteed: budgets.has_token_guarantee(),
+                ..hubneuro_core::UsageSummary::default()
+            },
+            cache: hubneuro_core::CachedUsagePresence::default(),
+            unconfirmed_writes: Vec::new(),
+            exit,
         }
     };
 
@@ -9329,70 +13146,142 @@ async fn run_external_runtime_turn(
         handle.stop().await;
     }
 
-    let (captured, collected_text) = forward.await.ok().unwrap_or((None, String::new()));
-    let saved_assistant_id = if collected_text.trim().is_empty() {
-        None
-    } else {
+    let (collected_text, unconfirmed) = forward.await.ok().unwrap_or_default();
+    let fallback_unconfirmed_note = unconfirmed.last().map(|(checkpoint_id, _)| {
+        format!(
+            "Запись файла могла выполниться, но контрольная точка отката не подтверждена (checkpoint #{checkpoint_id}). Проверьте файл вручную; авто-откат и повторные записи заблокированы."
+        )
+    });
+    let saved_assistant_id = if !collected_text.trim().is_empty() {
         storage.add_message(session_id, "assistant", &collected_text).ok()
+    } else if let Some(ref note) = fallback_unconfirmed_note {
+        storage.add_message(session_id, "assistant", note).ok()
+    } else {
+        None
     };
 
-    match captured {
-        Some(TurnOutcome::Done {
-            mut checkpoint_ids,
-            stop_reason,
-            assistant_message_id,
-        }) => {
-            if checkpoint_ids.is_empty()
-                && let Ok(ref ids) = run_result
-            {
-                checkpoint_ids.extend_from_slice(ids);
-            }
-            let final_msg_id = assistant_message_id.or(saved_assistant_id);
-            if let Some(msg_id) = final_msg_id {
-                let _ = storage.attach_checkpoints_to_message(&checkpoint_ids, msg_id);
-            }
-            TurnOutcome::Done {
-                checkpoint_ids,
-                stop_reason,
-                assistant_message_id: final_msg_id,
-            }
+    let mut checkpoints = coordinated.checkpoints.clone();
+    for (cp_id, _) in &unconfirmed {
+        if !checkpoints.contains(cp_id) {
+            checkpoints.push(*cp_id);
         }
-        Some(other) => other,
-        None => match run_result {
-            Ok(checkpoint_ids) => {
-                if let Some(msg_id) = saved_assistant_id {
-                    let _ = storage.attach_checkpoints_to_message(&checkpoint_ids, msg_id);
-                }
-                TurnOutcome::Done {
-                    checkpoint_ids,
-                    stop_reason: TurnStopReason::EndTurn,
-                    assistant_message_id: saved_assistant_id,
-                }
-            }
-            Err(ExternalRuntimeError::Cancelled) => TurnOutcome::Cancelled,
-            Err(err) => TurnOutcome::SetupFailed(err.user_message_ru()),
-        },
     }
+    if let Some(msg_id) = coordinated.exit.assistant_message_id.or(saved_assistant_id) {
+        let _ = storage.attach_checkpoints_to_message(&checkpoints, msg_id);
+    }
+
+    map_coordinated_outcome(coordinated, saved_assistant_id)
+}
+
+fn update_check_cache_path() -> Option<PathBuf> {
+    AppConfig::config_path()
+        .and_then(|path| path.parent().map(|dir| dir.join("update_check.json")))
+}
+
+fn load_update_check_cache() -> UpdateCheckCache {
+    let Some(path) = update_check_cache_path() else {
+        return UpdateCheckCache::default();
+    };
+    let Ok(meta) = std::fs::metadata(&path) else {
+        return UpdateCheckCache::default();
+    };
+    if meta.len() > 16 * 1024 {
+        return UpdateCheckCache::default();
+    }
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return UpdateCheckCache::default();
+    };
+    serde_json::from_str::<UpdateCheckCache>(&raw).unwrap_or_default()
+}
+
+fn merge_update_check_cache(
+    current: &mut UpdateCheckCache,
+    result: &UpdateCheckResult,
+    mut returned: UpdateCheckCache,
+) -> bool {
+    match result {
+        UpdateCheckResult::UpToDate | UpdateCheckResult::Available(_) => {
+            if returned.dismissed_version.is_none() {
+                returned.dismissed_version = current.dismissed_version.clone();
+            }
+            *current = returned;
+            true
+        }
+        UpdateCheckResult::Failed(_) => {
+            current.last_failed_at_secs = returned.last_failed_at_secs;
+            true
+        }
+        UpdateCheckResult::SkippedCustomEndpoint | UpdateCheckResult::SkippedCached => false,
+    }
+}
+
+fn save_update_check_cache(cache: &UpdateCheckCache) {
+    let Some(path) = update_check_cache_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let Ok(json) = serde_json::to_vec_pretty(cache) else {
+        return;
+    };
+    if std::fs::write(&path, json).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+}
+
+fn open_trusted_update_url(url: &str) -> Result<(), String> {
+    let trusted = hubneuro_core::update_check::build_trusted_downloads_urls(
+        hubneuro_core::DEFAULT_SITE_BASE_URL,
+    )
+    .is_some_and(|(downloads, checksums)| url == downloads || url == checksums);
+    if !trusted || url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("Ссылка на загрузку не прошла проверку.".to_owned());
+    }
+    #[cfg(target_os = "windows")]
+    let mut cmd = std::process::Command::new("explorer");
+    #[cfg(target_os = "macos")]
+    let mut cmd = std::process::Command::new("open");
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let mut cmd = std::process::Command::new("xdg-open");
+    cmd.arg(url)
+        .spawn()
+        .map(|_| ())
+        .map_err(|_| "Не удалось открыть страницу загрузки.".to_owned())
 }
 
 fn send_turn_finished(
     sender: &Sender<BackendEvent>,
     session_id: i64,
+    grants_epoch: u64,
     grants: SessionGrants,
     outcome: TurnOutcome,
 ) {
     let _ = sender.send(BackendEvent::TurnFinished {
         session_id,
         grants,
+        grants_epoch,
         outcome,
     });
 }
 
 fn main() {
-    let log_path = diagnostics::init_diagnostics(env!("CARGO_PKG_VERSION"));
-    let initial_config = load_initial_config();
+    diagnostics::install_panic_hook_once();
+    let diagnostics_handle = diagnostics::init_diagnostics(env!("CARGO_PKG_VERSION"));
+    let (initial_config, keyring_result) = load_initial_config_with_diag();
+    diagnostics_handle.emit_keyring(
+        keyring_result.outcome,
+        keyring_result.elapsed_ms,
+        keyring_result.worker_busy,
+    );
+    let initial_keyring_status = keyring_result.status_message_ru().map(str::to_owned);
     // Start folderless ("Без папки") so an install directory is never treated as a workspace.
     let initial_workspace = String::new();
+    let window_started = Instant::now();
 
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -9407,6 +13296,8 @@ fn main() {
         }
     };
 
+    let app_diagnostics = diagnostics_handle.clone();
+    let gpu_diagnostics = diagnostics_handle;
     gpui_platform::application()
         .with_assets(CombinedAssets)
         .run(move |cx: &mut App| {
@@ -9428,7 +13319,8 @@ fn main() {
                     let config = initial_config;
                     let workspace = initial_workspace;
                     let runtime = runtime;
-                    let log_path = log_path;
+                    let diagnostics = app_diagnostics;
+                    let keyring_status = initial_keyring_status;
                     move |window, cx| {
                         let view = cx.new(|cx| {
                             HubNeuroApp::new(
@@ -9437,25 +13329,341 @@ fn main() {
                                 config.clone(),
                                 workspace.clone(),
                                 runtime.clone(),
-                                log_path.clone(),
+                                diagnostics.clone(),
+                                keyring_status.clone(),
                             )
                         });
                         cx.new(|cx| Root::new(view, window, cx))
                     }
                 },
             );
+            let gpu_diagnostics = gpu_diagnostics;
             cx.spawn(async move |_| match opened.await {
                 Ok(_) => {
-                    tracing::info!(
-                        backend = diagnostics::detect_graphics_backend(),
-                        "gpu_window_initialized"
-                    );
+                    gpu_diagnostics.emit_event(DiagEvent::GpuWindowInitialized(
+                        WindowFields {
+                            backend: GraphicsBackend::from_label(diagnostics::detect_graphics_backend()),
+                            elapsed_ms: window_started
+                                .elapsed()
+                                .as_millis()
+                                .min(u128::from(u64::MAX)) as u64,
+                        },
+                    ));
                 }
-                Err(err) => {
-                    tracing::error!(%err, "failed to open main window");
+                Err(_) => {
+                    eprintln!("Не удалось открыть главное окно.");
                 }
             })
             .detach();
             cx.activate(true);
         });
+}
+
+#[cfg(test)]
+mod ui_regression_tests {
+    use super::*;
+    use hubneuro_core::{ConsentError, FileReceiptEntry};
+
+    #[test]
+    fn fallback_challenge_invalidates_on_uncheck_epoch_origin_and_request() {
+        let mut ch = FallbackChallenge {
+            origin: "https://api.example.com:443".to_owned(),
+            edit_epoch: 10,
+            request: 2,
+            checked: false,
+        };
+        assert_eq!(
+            confirm_fallback(&ch, "https://api.example.com:443", 10, 2),
+            Err(ConsentError::NotChecked)
+        );
+        ch.checked = true;
+        assert!(confirm_fallback(&ch, "https://api.example.com:443", 10, 2).is_ok());
+        // Unchecking revokes confirmation immediately.
+        ch.checked = false;
+        assert_eq!(
+            confirm_fallback(&ch, "https://api.example.com:443", 10, 2),
+            Err(ConsentError::NotChecked)
+        );
+        ch.checked = true;
+        // Origin, key edit epoch, and superseded request ID all fail closed.
+        assert_eq!(
+            confirm_fallback(&ch, "https://other.example.com:443", 10, 2),
+            Err(ConsentError::OriginMismatch)
+        );
+        assert_eq!(
+            confirm_fallback(&ch, "https://api.example.com:443", 11, 2),
+            Err(ConsentError::StaleEpoch)
+        );
+        assert_eq!(
+            confirm_fallback(&ch, "https://api.example.com:443", 10, 3),
+            Err(ConsentError::StaleRequest)
+        );
+    }
+
+    #[test]
+    fn stale_grants_epoch_is_rejected_after_revoke_and_downgrade() {
+        let mut returned_live = SessionGrants::new();
+        returned_live.set_trust_level(TrustLevel::ExtendedPc);
+        let started_epoch = 7;
+        let mut current = returned_live.clone();
+
+        current.revoke_all();
+        let revoked_epoch = started_epoch + 1;
+        assert_eq!(current.trust_level(), TrustLevel::Standard);
+        assert!(!should_accept_turn_grants(
+            Some(42),
+            42,
+            revoked_epoch,
+            started_epoch
+        ));
+        assert!(should_accept_turn_grants(
+            Some(42),
+            42,
+            revoked_epoch,
+            revoked_epoch
+        ));
+        assert!(!should_accept_turn_grants(
+            Some(42),
+            43,
+            revoked_epoch,
+            revoked_epoch
+        ));
+
+        let mut downgraded = SessionGrants::new();
+        downgraded.set_trust_level(TrustLevel::ExtendedPc);
+        let before_downgrade_epoch = 11;
+        downgraded.set_trust_level(TrustLevel::Standard);
+        assert_eq!(downgraded.trust_level(), TrustLevel::Standard);
+        assert!(is_trust_downgrade(
+            TrustLevel::ExtendedPc,
+            TrustLevel::Standard
+        ));
+        assert!(!should_accept_turn_grants(
+            Some(42),
+            42,
+            before_downgrade_epoch + 1,
+            before_downgrade_epoch
+        ));
+    }
+
+    #[test]
+    fn merge_update_check_cache_preserves_failure_timestamp_without_refreshing_ttl() {
+        let t = 1_700_000_000_i64;
+        let mut current = UpdateCheckCache {
+            dismissed_version: Some("0.1.1-beta".to_owned()),
+            ..UpdateCheckCache::default()
+        };
+        let failed_returned = UpdateCheckCache {
+            last_failed_at_secs: Some(t),
+            ..UpdateCheckCache::default()
+        };
+        assert!(merge_update_check_cache(
+            &mut current,
+            &UpdateCheckResult::Failed(
+                hubneuro_core::diagnostics::UpdateCheckOutcome::SignatureInvalid,
+            ),
+            failed_returned,
+        ));
+        assert_eq!(current.last_failed_at_secs, Some(t));
+        assert_eq!(current.last_verified_at_secs, 0);
+        assert!(!current.is_fresh(t + 1));
+        assert_eq!(current.dismissed_version.as_deref(), Some("0.1.1-beta"));
+
+        let t2 = t + 3_600;
+        let verified_returned = UpdateCheckCache {
+            last_verified_at_secs: t2,
+            last_checked_at_secs: t2,
+            ..UpdateCheckCache::default()
+        };
+        assert!(merge_update_check_cache(
+            &mut current,
+            &UpdateCheckResult::UpToDate,
+            verified_returned,
+        ));
+        assert_eq!(current.last_verified_at_secs, t2);
+        assert_eq!(current.last_failed_at_secs, None);
+        assert!(current.is_fresh(t2 + 1));
+        assert_eq!(current.dismissed_version.as_deref(), Some("0.1.1-beta"));
+
+        let before = current.clone();
+        let skipped_returned = UpdateCheckCache {
+            last_verified_at_secs: t2 + 100,
+            last_failed_at_secs: Some(t2 + 100),
+            dismissed_version: Some("9.9.9".to_owned()),
+            ..UpdateCheckCache::default()
+        };
+        assert!(!merge_update_check_cache(
+            &mut current,
+            &UpdateCheckResult::SkippedCustomEndpoint,
+            skipped_returned,
+        ));
+        assert_eq!(current, before);
+    }
+
+    #[test]
+    fn new_app_config_and_session_grants_start_standard() {
+        let _config = AppConfig::default();
+        assert_eq!(SessionGrants::new().trust_level(), TrustLevel::Standard);
+        assert_eq!(TrustLevel::Standard.label_ru(), "Стандартный");
+        assert_eq!(TrustLevel::WorkspaceAuto.label_ru(), "Авто в папке");
+        assert_eq!(TrustLevel::ExtendedPc.label_ru(), "Расширенный доступ");
+    }
+
+    #[test]
+    fn starter_cards_expose_five_non_empty_entries() {
+        for has_workspace in [false, true] {
+            let cards = starter_task_cards(has_workspace);
+            assert_eq!(cards.len(), 5);
+            for card in cards {
+                assert!(!card.title.trim().is_empty());
+                assert!(!card.description.trim().is_empty());
+                assert!(!card.prompt.trim().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn escape_never_deletes_and_respects_overlay_priority() {
+        let modal = AppModal::Delete {
+            session_id: 42,
+            title: "Тест".to_owned(),
+            epoch: 1,
+        };
+        assert_eq!(modal, AppModal::Delete { session_id: 42, title: "Тест".to_owned(), epoch: 1 });
+        assert_eq!(resolve_escape_action(true, true, true), EscapeAction::CloseModal);
+        assert_eq!(resolve_escape_action(false, true, true), EscapeAction::DenyApproval);
+        assert_eq!(resolve_escape_action(false, false, true), EscapeAction::StopGeneration);
+        assert_eq!(resolve_escape_action(false, false, false), EscapeAction::None);
+    }
+
+    #[test]
+    fn meter_and_suggestions_stay_honest_across_turn_and_origin_reset() {
+        let empty = compute_quota_summary(
+            &LiveQuotaSnapshot::default(),
+            UsageWindowSummary::default(),
+            true,
+            1_798_200_000,
+            false,
+        );
+        let reset_meter = compute_meter(0, None, &empty, 0, 1_798_200_000);
+        assert_eq!(meter_ring_pct(&reset_meter), None);
+        assert_eq!(meter_label(&reset_meter), "Нет данных о лимите");
+
+        let reply_a = ReplyRef {
+            session: 7,
+            message: 100,
+            workspace: PathBuf::from("/tmp/ws"),
+            epoch: 3,
+        };
+        let reply_b = ReplyRef {
+            message: 101,
+            ..reply_a.clone()
+        };
+        let receipt_a = FileReceipt {
+            checkpoint_id: 1,
+            session_id: 7,
+            message_id: Some(100),
+            change_set_id: Some("cs-a".to_owned()),
+            step_id: 1,
+            summary: "edit".to_owned(),
+            undone: false,
+            created_at: 1,
+            files: vec![FileReceiptEntry {
+                rel_path: "a.txt".to_owned(),
+                existed_before: true,
+                after_sha256: Some("abc".to_owned()),
+                lines_added: 1,
+                lines_removed: 0,
+            }],
+        };
+        assert!(suggested_undo(reply_b, &[receipt_a]).is_none());
+    }
+}
+
+#[cfg(test)]
+mod studio_regression_tests {
+    use super::*;
+    use crate::media_view::{DIRTY_SCENE_PROMPT_RU, DRAFT_EXPORT_LABEL_RU, UNBIND_CONFIRM_RU};
+    use crate::studio_state::paginate_projects;
+
+    #[test]
+    fn studio_defaults_have_stable_draft_ids_loading_quota_and_honest_copy() {
+        let state = StudioState::default();
+        assert_eq!(state.draft_scenes.len(), state.draft_scene_ids.len());
+        assert_eq!(state.quota_view, QuotaView::Loading);
+        assert!(state.checked_edit.is_none());
+        assert!(state.pending_unbind.is_none());
+        assert!(state.pending_nav_confirm.is_none());
+        assert_eq!(
+            UNBIND_CONFIRM_RU,
+            "Отвязать файл от сцены? Файл останется в библиотеке."
+        );
+        assert_eq!(
+            DIRTY_SCENE_PROMPT_RU,
+            "В сцене есть несохранённые изменения. Сохранить перед переходом?"
+        );
+        assert_eq!(
+            DRAFT_EXPORT_LABEL_RU,
+            "Черновой комплект (с перечнем пропусков)"
+        );
+    }
+
+    #[test]
+    fn studio_invalidate_edit_plan_clears_checked_and_preview() {
+        let mut state = StudioState {
+            edit_preview: Some("preview".to_owned()),
+            prepared_edit: Some(hubneuro_core::media::PreparedEditCommand {
+                staging_dir: PathBuf::from("/tmp/s"),
+                output_path: PathBuf::from("/tmp/o.mp4"),
+                output_part_file: "o.part.mp4".to_owned(),
+                args: vec!["-i".to_owned()],
+                filtergraph: None,
+            }),
+            ..Default::default()
+        };
+        state.invalidate_edit_plan();
+        assert!(state.edit_preview.is_none());
+        assert!(state.prepared_edit.is_none());
+        assert!(state.checked_edit.is_none());
+    }
+
+    #[test]
+    fn studio_pagination_and_op_key_prevent_hidden_projects_and_stale_updates() {
+        let list = [10, 20, 30, 40, 50, 60, 70];
+        let (page2, idx, total) = paginate_projects(&list, 1, 6);
+        assert_eq!(page2, &[70]);
+        assert_eq!((idx, total), (1, 2));
+
+        let stale = OpKey {
+            seq: 1,
+            epoch: 0,
+            work: Work::Render,
+            scene: None,
+            project: Some((1, 2)),
+            recipient: hubneuro_core::digest_bytes(b"https://a"),
+            input: hubneuro_core::digest_bytes(b"r"),
+        };
+        assert!(!op_key_is_current(&stale, 1, Some(1), Some(1)));
+        assert!(!op_key_is_current(&stale, 0, Some(1), Some(2)));
+        assert!(op_key_is_current(&stale, 0, Some(1), Some(1)));
+    }
+
+    #[test]
+    fn skill_import_token_rejects_out_of_order_picker_and_epoch_drift() {
+        let first = SkillImportToken {
+            workspace_epoch: 1,
+            import_epoch: 2,
+            preview_id: 10,
+        };
+        let second = SkillImportToken {
+            workspace_epoch: 1,
+            import_epoch: 3,
+            preview_id: 11,
+        };
+        assert!(!skill_import_token_matches(Some(second), 1, 3, first));
+        assert!(skill_import_token_matches(Some(second), 1, 3, second));
+        assert!(!skill_import_token_matches(Some(second), 2, 3, second));
+        assert!(!skill_import_token_matches(Some(second), 1, 4, second));
+        assert!(!skill_import_token_matches(None, 1, 3, second));
+    }
 }

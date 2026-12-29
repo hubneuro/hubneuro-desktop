@@ -327,6 +327,35 @@ fn loader_rejects_invalid_frontmatter_size_id_and_secrets() {
     }
 }
 
+#[cfg(windows)]
+fn assert_windows_catalog_fails_closed(catalog: &SkillCatalog, expected_rejected: usize) {
+    assert_eq!(catalog.builtins.len(), 15);
+    assert!(catalog.user.is_empty(), "user skills must stay inactive on Windows");
+    assert!(
+        catalog.project.is_empty(),
+        "project skills must stay inactive on Windows"
+    );
+    assert!(catalog.pending_project_consent.is_empty());
+    assert!(catalog.quarantined.is_empty());
+    assert_eq!(
+        catalog.rejected.len(),
+        expected_rejected,
+        "unexpected rejected entries: {:?}",
+        catalog.rejected
+    );
+    for (_, error) in &catalog.rejected {
+        assert!(
+            matches!(
+                error,
+                SkillLoadError::IoError { reason, .. }
+                    if reason.to_ascii_lowercase().contains("unsupported")
+            ),
+            "expected unsupported guarantee rejection, got {error:?}"
+        );
+    }
+}
+
+#[cfg(not(windows))]
 #[test]
 fn catalog_enforces_project_consent_and_hash_changes() {
     let root = make_temp_dir("catalog");
@@ -411,4 +440,142 @@ fn loader_rejects_symlink_escape() {
     assert!(registry.all().is_empty());
     assert_eq!(rejected.len(), 1);
     assert!(matches!(rejected[0].1, SkillLoadError::InvalidPath { .. }));
+}
+
+#[test]
+fn skills_v1_thirty_case_resolver_oracle_passes_exact_match() {
+    use hubneuro_skills::{
+        Candidate, Pick, ResolveInput, Scope, SkillKey, bundled_loaded_skills,
+        has_multiple_intents, resolve_skills,
+    };
+    use std::collections::BTreeSet;
+
+    let raw = include_str!("fixtures/skills-v1.json");
+    let mut parsed_cases: Vec<(String, SkillMode, String, Vec<String>)> = Vec::new();
+    for line in raw.lines() {
+        let t = line.trim().trim_end_matches(',');
+        if !t.starts_with("{\"id\":") {
+            continue;
+        }
+        let field_str = |key: &str| -> String {
+            let needle = format!("\"{key}\":\"");
+            let start = t.find(&needle).expect("field present") + needle.len();
+            let rest = &t[start..];
+            let end = rest.find('"').expect("closing quote");
+            rest[..end].to_owned()
+        };
+        let id = field_str("id");
+        let mode = SkillMode::parse(&field_str("mode")).expect("valid mode");
+        let prompt = field_str("prompt");
+        let exp_needle = "\"expected_skill_ids\":[";
+        let exp_start = t.find(exp_needle).expect("expected_skill_ids") + exp_needle.len();
+        let exp_end = t[exp_start..].find(']').expect("closing bracket") + exp_start;
+        let expected: Vec<String> = t[exp_start..exp_end]
+            .split(',')
+            .map(|item| item.trim().trim_matches('"'))
+            .filter(|item| !item.is_empty())
+            .map(str::to_owned)
+            .collect();
+        parsed_cases.push((id, mode, prompt, expected));
+    }
+    assert_eq!(parsed_cases.len(), 30);
+
+    let loaded = bundled_loaded_skills().expect("bundled loaded");
+    let pool: Vec<Candidate<'_>> = loaded
+        .iter()
+        .map(|item| Candidate {
+            key: SkillKey {
+                source: SkillSource::Builtin,
+                scope: Scope::Bundle,
+                id: item.skill.id.clone(),
+                sha256: item.content_sha256.clone(),
+            },
+            skill: &item.skill,
+            approved: true,
+        })
+        .collect();
+    let disabled = BTreeSet::new();
+
+    for (id, mode, prompt, expected) in &parsed_cases {
+        let res = resolve_skills(
+            &pool,
+            ResolveInput {
+                mode: *mode,
+                intent: prompt,
+                pick: &Pick::Auto,
+                disabled_skill_ids: &disabled,
+                allow_second: has_multiple_intents(prompt),
+            },
+        )
+        .expect("resolve ok");
+        let actual: Vec<String> = res.items.into_iter().map(|a| a.key.id).collect();
+        assert_eq!(
+            &actual, expected,
+            "oracle mismatch on {id} ({mode:?}, {prompt:?}): actual={actual:?}, expected={expected:?}"
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn catalog_enforces_project_consent_and_hash_changes() {
+    let root = make_temp_dir("catalog-win");
+    let _guard = TempDirGuard(root.clone());
+
+    let user_dir = root.join("user-skills");
+    let proj_dir = root.join("project-skills");
+    fs::create_dir_all(user_dir.join("u-good")).unwrap();
+    fs::create_dir_all(proj_dir.join("p-one")).unwrap();
+    fs::write(
+        user_dir.join("u-good/SKILL.md"),
+        valid_external_skill("user-helper", ""),
+    )
+    .unwrap();
+    let proj_content = valid_external_skill("proj-helper", "");
+    let proj_hash = sha256_hex(proj_content.as_bytes());
+    fs::write(proj_dir.join("p-one/SKILL.md"), &proj_content).unwrap();
+
+    let catalog = SkillCatalog::load(Some(&user_dir), Some(&proj_dir), &BTreeMap::new());
+    assert_windows_catalog_fails_closed(&catalog, 2);
+    assert!(catalog.to_registry().get("user-helper").is_none());
+    assert!(catalog.to_registry().get("proj-helper").is_none());
+
+    let mut approved = BTreeMap::new();
+    approved.insert("proj-helper".to_string(), proj_hash);
+    let catalog_approved = SkillCatalog::load(Some(&user_dir), Some(&proj_dir), &approved);
+    assert_windows_catalog_fails_closed(&catalog_approved, 2);
+    assert!(catalog_approved.to_registry().get("proj-helper").is_none());
+}
+
+#[cfg(not(windows))]
+#[test]
+fn loader_rejects_external_shadowing_of_all_fifteen_builtin_ids() {
+    let root = make_temp_dir("shadow-all-15");
+    let _guard = TempDirGuard(root.clone());
+    for id in hubneuro_skills::RESERVED_BUILTIN_IDS {
+        let sub = root.join(id);
+        fs::create_dir_all(&sub).expect("subdir");
+        fs::write(sub.join("SKILL.md"), valid_external_skill(id, "")).expect("write");
+    }
+    let catalog = SkillCatalog::load(Some(&root), None, &BTreeMap::new());
+    assert!(catalog.user.is_empty());
+    assert_eq!(catalog.rejected.len(), 15);
+    assert_eq!(catalog.builtins.len(), 15);
+}
+
+#[cfg(windows)]
+#[test]
+fn loader_rejects_external_shadowing_of_all_fifteen_builtin_ids() {
+    let root = make_temp_dir("shadow-all-15-win");
+    let _guard = TempDirGuard(root.clone());
+    for id in hubneuro_skills::RESERVED_BUILTIN_IDS {
+        let sub = root.join(id);
+        fs::create_dir_all(&sub).expect("subdir");
+        fs::write(sub.join("SKILL.md"), valid_external_skill(id, "")).expect("write");
+    }
+    let catalog = SkillCatalog::load(Some(&root), None, &BTreeMap::new());
+    assert_windows_catalog_fails_closed(&catalog, 1);
+    for id in hubneuro_skills::RESERVED_BUILTIN_IDS {
+        assert!(catalog.to_registry().get(id).is_some(), "builtin {id} must remain");
+    }
 }

@@ -2,6 +2,7 @@
 //! task state records stored in SQLite (`task_states`).
 
 use crate::agent::TurnStopReason;
+use crate::verify::{Finding, TargetRev, VerificationReport, covers_latest};
 
 /// High-level execution phase of a user turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -159,6 +160,35 @@ pub fn compute_completion_status(
         CompletionStatus::Partial
     } else if verify_passed_after_last_write {
         CompletionStatus::Verified
+    } else {
+        CompletionStatus::ChangedUnverified
+    }
+}
+
+/// Computes an honest [`CompletionStatus`] directly from byte-bound [`VerificationReport`]
+/// evidence. Returns [`CompletionStatus::Verified`] strictly when `covers_latest` is true.
+pub fn compute_completion_status_from_report(
+    has_changes: bool,
+    report: Option<&VerificationReport>,
+    latest: &[TargetRev],
+    interrupted: Option<TurnStopReason>,
+) -> CompletionStatus {
+    if let Some(reason) = interrupted {
+        return compute_completion_status(has_changes, false, false, Some(reason));
+    }
+    if !has_changes {
+        return CompletionStatus::Answered;
+    }
+    let Some(rep) = report else {
+        return CompletionStatus::ChangedUnverified;
+    };
+    if covers_latest(rep, latest) {
+        return CompletionStatus::Verified;
+    }
+    let any_fail = rep.rows.iter().any(|r| matches!(r.finding, Finding::Fail { .. }));
+    let any_pass = rep.rows.iter().any(|r| r.finding == Finding::Pass);
+    if any_fail || any_pass {
+        CompletionStatus::Partial
     } else {
         CompletionStatus::ChangedUnverified
     }

@@ -518,6 +518,90 @@ pub fn media_scope_key(api_base_url: &str, api_key: &str) -> String {
     format!("acct-{prefix}")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SceneRev {
+    pub project: i64,
+    pub project_rev: u32,
+    pub scene: i64,
+    pub scene_rev: u32,
+}
+
+impl SceneRev {
+    pub fn from_bundle(project: &MediaProject, scene: &MediaScene) -> Self {
+        Self {
+            project: project.id,
+            project_rev: project.revision,
+            scene: scene.id,
+            scene_rev: scene.revision,
+        }
+    }
+}
+
+/// Editable media slot inside one storyboard scene.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Slot {
+    Image,
+    Speech,
+}
+
+impl Slot {
+    pub const fn as_kind(self) -> MediaKind {
+        match self {
+            Self::Image => MediaKind::Image,
+            Self::Speech => MediaKind::Speech,
+        }
+    }
+
+    pub const fn label_ru(self) -> &'static str {
+        match self {
+            Self::Image => "фото",
+            Self::Speech => "озвучку",
+        }
+    }
+}
+
+/// Validated editable fields applied atomically via `save_scene_cas`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScenePatch {
+    pub prompt: String,
+    pub narration: String,
+    pub voice: VoicePreset,
+    pub duration_ms: u64,
+}
+
+/// Updated scene row paired with its new optimistic revision token.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppliedScene {
+    pub scene: MediaScene,
+    pub rev: SceneRev,
+}
+
+/// Explicit outcome of binding a generated asset to a scene slot via `bind_asset_cas`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Attachment {
+    Attached(AppliedScene),
+    StoredOnly { asset_id: i64, cause: MediaError },
+}
+
+/// One verified scene ready for deterministic timeline assembly or export.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedScene {
+    pub scene: MediaScene,
+    pub image_path: Option<std::path::PathBuf>,
+    pub audio_path: Option<std::path::PathBuf>,
+    pub audio_duration_ms: Option<u64>,
+}
+
+/// Verified storyboard bundle checked against disk paths, sizes, SHA-256 digests, and durations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedBundle {
+    pub project: MediaProject,
+    pub scenes: Vec<VerifiedScene>,
+    pub total_duration_ms: u64,
+    pub missing_items: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum MediaError {
     #[error("дневной лимит ({kind}): {limit}, повтор через {retry_after_secs} с")]
@@ -536,6 +620,8 @@ pub enum MediaError {
     ContentPolicy { message: String },
     #[error("временная ошибка сервера ({status}): {message}")]
     TransientUpstream { status: u16, message: String },
+    #[error("конфликт версии: {0}")]
+    Conflict(String),
     #[error("некорректные входные данные: {0}")]
     InvalidInput(String),
     #[error("ffmpeg недоступен: {0}")]
@@ -575,6 +661,7 @@ impl MediaError {
             Self::RateLimited { .. } => "media_rate_limited",
             Self::ContentPolicy { .. } => "content_policy_violation",
             Self::TransientUpstream { .. } => "transient_upstream",
+            Self::Conflict(_) => "conflict",
             Self::InvalidInput(_) => "invalid_input",
             Self::FfmpegUnavailable(_) => "ffmpeg_unavailable",
             Self::Jail(_) => "jail_denied",
@@ -621,6 +708,7 @@ impl MediaError {
                     format!("Сервис временно недоступен (код {status}): {message}")
                 }
             }
+            Self::Conflict(msg) => msg.clone(),
             Self::InvalidInput(msg) => msg.clone(),
             Self::FfmpegUnavailable(msg) => {
                 if msg.trim().is_empty() {

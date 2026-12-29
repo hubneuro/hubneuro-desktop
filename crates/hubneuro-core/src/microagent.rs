@@ -3,7 +3,8 @@
 use std::fmt;
 use std::fs;
 use std::path::Component;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use grep_regex::RegexMatcherBuilder;
 use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkMatch};
@@ -11,9 +12,21 @@ use ignore::WalkBuilder;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 
-use crate::gateway::{ChatEvent, ChatMessage, ChatRequest, GatewayClient, GatewayError, next_chat_event};
+use crate::gateway::{
+    ChatAttemptEvent, ChatEvent, ChatMessage, ChatRequest, GatewayClient, GatewayError,
+    next_chat_attempt_event,
+};
+use crate::protocol::request::{
+    MessageSpanSource, PrepareChatParams, authorize as authorize_chat, build_live_stamp,
+    prepare_chat_with_sources, route_for_base_url, schemas_digest, serialize_chat_request,
+};
+use crate::protocol::{Api, ChatTerminal};
+use crate::runtime::accounting::{MeterMode, SampleOrigin, TurnAccounting, UsageSample};
 use crate::governor::QuotaZone;
-use crate::ledger::{BudgetError, UsageLedger};
+use crate::ledger::{
+    BudgetError, ChargeId, MicroCredits, MicroUsd, NotSentProof, Owner, Tokens,
+    TurnBudgets, UsageLedger,
+};
 use crate::project_map::{ListDirResult, extract_symbol_outline, list_dir as list_dir_impl};
 use crate::router::UserMode;
 use crate::security::{
@@ -401,7 +414,21 @@ pub struct MicroAgentRequest {
     pub files: Vec<ScopedFileId>,
     pub model: String,
     pub max_output_tokens: u32,
-    pub estimated_cost_micro: u64,
+    pub estimated_tokens: Tokens,
+    pub estimated_credits: Option<MicroCredits>,
+    pub estimated_usd: Option<MicroUsd>,
+    pub charge_id: ChargeId,
+}
+
+static NEXT_STANDALONE_MICRO_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_standalone_charge_id() -> ChargeId {
+    let seq = NEXT_STANDALONE_MICRO_SEQ
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            current.checked_add(1)
+        })
+        .unwrap_or(1);
+    ChargeId::new(u64::MAX, seq, 1)
 }
 
 impl MicroAgentRequest {
@@ -410,7 +437,7 @@ impl MicroAgentRequest {
         goal: BoundedText<MICRO_BOUNDED_TEXT_MAX>,
         files: Vec<ScopedFileId>,
         model: impl Into<String>,
-        estimated_cost_micro: u64,
+        estimated_tokens: Tokens,
     ) -> Self {
         Self {
             task,
@@ -418,8 +445,26 @@ impl MicroAgentRequest {
             files,
             model: model.into(),
             max_output_tokens: MICRO_REPORT_MAX_TOKENS,
-            estimated_cost_micro,
+            estimated_tokens,
+            estimated_credits: None,
+            estimated_usd: None,
+            charge_id: next_standalone_charge_id(),
         }
+    }
+
+    pub fn with_credits(mut self, estimate: MicroCredits) -> Self {
+        self.estimated_credits = Some(estimate);
+        self
+    }
+
+    pub fn with_usd(mut self, estimate: MicroUsd) -> Self {
+        self.estimated_usd = Some(estimate);
+        self
+    }
+
+    pub fn with_charge_id(mut self, charge_id: ChargeId) -> Self {
+        self.charge_id = charge_id;
+        self
     }
 }
 
@@ -442,12 +487,12 @@ pub struct MicroReport {
     pub uncertainties: Vec<String>,
 }
 
-/// Runs isolated, non-recursive, read-only micro-subagents bounded by a shared
-/// [`UsageLedger`] and a semaphore of [`MICRO_MAX_CONCURRENT`] slots.
+/// Runs isolated, non-recursive, read-only micro-subagents bounded by shared
+/// typed [`TurnBudgets`] and a semaphore of [`MICRO_MAX_CONCURRENT`] slots.
 #[derive(Clone)]
 pub struct MicroAgentRunner {
     semaphore: Arc<Semaphore>,
-    ledger: Arc<UsageLedger>,
+    budgets: Arc<TurnBudgets>,
     workspace: Arc<ReadOnlyWorkspaceAccess>,
     client: GatewayClient,
 }
@@ -455,12 +500,28 @@ pub struct MicroAgentRunner {
 impl MicroAgentRunner {
     pub fn new(
         client: GatewayClient,
-        ledger: Arc<UsageLedger>,
+        ledger: Arc<UsageLedger<Tokens>>,
+        workspace: Arc<ReadOnlyWorkspaceAccess>,
+    ) -> Self {
+        Self::with_budgets(
+            client,
+            Arc::new(TurnBudgets {
+                tokens: Some((*ledger).clone()),
+                credits: None,
+                usd: None,
+            }),
+            workspace,
+        )
+    }
+
+    pub fn with_budgets(
+        client: GatewayClient,
+        budgets: Arc<TurnBudgets>,
         workspace: Arc<ReadOnlyWorkspaceAccess>,
     ) -> Self {
         Self {
             semaphore: Arc::new(Semaphore::new(MICRO_MAX_CONCURRENT)),
-            ledger,
+            budgets,
             workspace,
             client,
         }
@@ -470,18 +531,57 @@ impl MicroAgentRunner {
         self.semaphore.available_permits()
     }
 
-    pub fn ledger(&self) -> &Arc<UsageLedger> {
-        &self.ledger
+    pub fn budgets(&self) -> &Arc<TurnBudgets> {
+        &self.budgets
+    }
+
+    pub fn ledger(&self) -> Option<&UsageLedger<Tokens>> {
+        self.budgets.tokens.as_ref()
     }
 
     pub fn workspace(&self) -> &Arc<ReadOnlyWorkspaceAccess> {
         &self.workspace
     }
 
+    /// Executes a single one-shot request with zero parent history and zero tools,
+    /// allocating its [`ChargeId`] and reservation from the shared root [`TurnAccounting`] owner.
+    pub async fn run_with_accounting(
+        &self,
+        mut request: MicroAgentRequest,
+        accounting: &Arc<Mutex<TurnAccounting>>,
+        cancellation: Option<&Cancellation>,
+    ) -> Result<MicroReport, MicroError> {
+        let charge_id = {
+            let mut guard = accounting
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard
+                .next_charge_id(1)
+                .map_err(|err| MicroError::InvalidInput(err.to_string()))?
+        };
+        request.charge_id = charge_id;
+        self.run_against_accounting(request, accounting, cancellation)
+            .await
+    }
+
     /// Executes a single one-shot request with zero parent history and zero tools.
     pub async fn run(
         &self,
         request: MicroAgentRequest,
+        cancellation: Option<&Cancellation>,
+    ) -> Result<MicroReport, MicroError> {
+        let local_accounting = Arc::new(Mutex::new(TurnAccounting::new(
+            request.charge_id.root_turn,
+            Arc::clone(&self.budgets),
+        )));
+        self.run_against_accounting(request, &local_accounting, cancellation)
+            .await
+    }
+
+    async fn run_against_accounting(
+        &self,
+        request: MicroAgentRequest,
+        accounting: &Arc<Mutex<TurnAccounting>>,
         cancellation: Option<&Cancellation>,
     ) -> Result<MicroReport, MicroError> {
         if cancellation.is_some_and(Cancellation::is_cancelled) {
@@ -498,7 +598,21 @@ impl MicroAgentRunner {
             .try_acquire_owned()
             .map_err(|_| MicroError::ConcurrencyLimitReached)?;
 
-        let mut reservation = self.ledger.reserve_child(request.estimated_cost_micro)?;
+        let charge_id = request.charge_id;
+        let reserved = {
+            let mut guard = accounting
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard
+                .reserve(
+                    charge_id,
+                    Owner::Child,
+                    request.estimated_tokens,
+                    request.estimated_credits,
+                    request.estimated_usd,
+                )
+                .map_err(|err| MicroError::InvalidInput(err.to_string()))?
+        };
         let context = self.build_read_only_context(&request);
         let system = format!(
             "Ты одноразовый помощник только для чтения ({}). \
@@ -519,37 +633,246 @@ impl MicroAgentRunner {
         )
         .with_max_tokens(max_tokens);
 
-        reservation.mark_sent();
-        let mut stream = self.client.stream_chat(&chat_request).await?;
-        let mut raw_text = String::new();
-        let mut reported_tokens: Option<u32> = None;
-
-        while let Some(item) = next_chat_event(&mut stream).await {
-            if cancellation.is_some_and(Cancellation::is_cancelled) {
-                return Err(MicroError::Cancelled);
+        let prep_result = (|| -> Result<crate::protocol::AuthorizedChat, MicroError> {
+            let route_key = route_for_base_url(self.client.base_url(), model, Api::ChatCompletions)
+                .map_err(|err| MicroError::Gateway(GatewayError::Network(err.to_string())))?;
+            let span_sources = vec![
+                MessageSpanSource::plain(
+                    chat_request.messages[0].clone(),
+                    crate::context::cost::SourceOwnerKey {
+                        kind: 1,
+                        scope: "micro".to_owned(),
+                        id: "system".to_owned(),
+                        revision: "r1".to_owned(),
+                        occurrence: 0,
+                    },
+                    crate::context::cost::Bucket::System,
+                    Some(crate::context::cost::ProtectedReason::Policy),
+                ),
+                MessageSpanSource::plain(
+                    chat_request.messages[1].clone(),
+                    crate::context::cost::SourceOwnerKey {
+                        kind: 9,
+                        scope: "micro".to_owned(),
+                        id: "prompt".to_owned(),
+                        revision: "r1".to_owned(),
+                        occurrence: 1,
+                    },
+                    crate::context::cost::Bucket::Request,
+                    Some(crate::context::cost::ProtectedReason::RequestPayload),
+                ),
+            ];
+            let prepared = prepare_chat_with_sources(PrepareChatParams {
+                route: route_key.clone(),
+                model,
+                messages: &span_sources,
+                temperature: chat_request.temperature,
+                max_tokens: chat_request.max_tokens,
+                tools: None,
+                draft_epoch: 1,
+                consent: crate::security::digest_bytes(&[]),
+                folder_generation: 1,
+                input_count: crate::context::cost::Count::Estimate(Tokens(request.estimated_tokens.0)),
+                output_cap: Some(Tokens(u64::from(max_tokens))),
+                tariff: None,
+                quote_valid_until: Some(
+                    std::time::Instant::now() + std::time::Duration::from_secs(300),
+                ),
+            })
+            .map_err(|err| MicroError::Gateway(GatewayError::Network(err.to_string())))?;
+            let live_body = serialize_chat_request(&chat_request)
+                .map_err(|err| MicroError::Gateway(GatewayError::Network(err.to_string())))?;
+            let live_schemas = schemas_digest(None)
+                .map_err(|err| MicroError::Gateway(GatewayError::Network(err.to_string())))?;
+            let live = build_live_stamp(
+                1,
+                &route_key,
+                crate::security::digest_bytes(&[]),
+                live_schemas,
+                &live_body,
+                None,
+                1,
+                std::time::Instant::now(),
+            );
+            authorize_chat(prepared, &live)
+                .map_err(|err| MicroError::Gateway(GatewayError::Network(err.to_string())))
+        })();
+        let authorized = match prep_result {
+            Ok(auth) => auth,
+            Err(err) => {
+                let mut guard = accounting
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let _ = guard.release_unsent(reserved);
+                return Err(err);
             }
-            match item? {
-                ChatEvent::Delta(delta) => raw_text.push_str(&delta),
-                ChatEvent::Usage(usage) => {
-                    let total = if usage.total_tokens > 0 {
-                        usage.total_tokens
+        };
+        if cancellation.is_some_and(Cancellation::is_cancelled) {
+            let mut guard = accounting
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let _ = guard.release_unsent(reserved);
+            return Err(MicroError::Cancelled);
+        }
+        let mut flight = {
+            let mut guard = accounting
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard
+                .begin_io(reserved)
+                .map_err(|err| MicroError::InvalidInput(err.to_string()))?
+        };
+        let mut stream = self.client.send_chat(authorized, &mut flight);
+        let mut raw_text = String::new();
+        let mut terminal: Option<ChatTerminal> = None;
+        let mut last_raw_usage: Option<crate::protocol::RawUsagePresence> = None;
+        let mut saw_raw_usage = false;
+        let mut stream_err: Option<(MicroError, crate::attempt::Delivery)> = None;
+        let mut observed_output = false;
+
+        while let Some(item) = next_chat_attempt_event(&mut stream).await {
+            if cancellation.is_some_and(Cancellation::is_cancelled) {
+                stream_err = Some((
+                    MicroError::Cancelled,
+                    if observed_output {
+                        crate::attempt::Delivery::Partial
                     } else {
-                        usage.prompt_tokens.saturating_add(usage.completion_tokens)
+                        crate::attempt::Delivery::Unknown
+                    },
+                ));
+                break;
+            }
+            match item {
+                ChatAttemptEvent::Head(_) => {}
+                ChatAttemptEvent::Failure(failure) => {
+                    observed_output |= failure.observed_output;
+                    let delivery = if observed_output {
+                        crate::attempt::Delivery::Partial
+                    } else {
+                        failure.delivery
                     };
-                    reported_tokens = Some(reported_tokens.unwrap_or(0).saturating_add(total));
+                    stream_err = Some((failure.error.into(), delivery));
+                    break;
                 }
-                ChatEvent::Done => break,
-                ChatEvent::QuotaHeaders(_)
-                | ChatEvent::ResponseModel(_)
-                | ChatEvent::FinishReason(_)
-                | ChatEvent::ToolCalls(_) => {}
+                ChatAttemptEvent::Event(ChatEvent::Delta(delta)) => {
+                    observed_output = true;
+                    raw_text.push_str(&delta);
+                }
+                ChatAttemptEvent::Event(ChatEvent::RawUsage(raw)) => {
+                    saw_raw_usage = true;
+                    last_raw_usage = Some(raw.clone());
+                    let sample = UsageSample {
+                        charge: charge_id,
+                        seq: None,
+                        mode: MeterMode::Cumulative,
+                        origin: SampleOrigin::Provider,
+                        input: raw.prompt_tokens,
+                        output: raw.completion_tokens,
+                        total: raw.total_tokens,
+                        cached_tokens: raw.cached_tokens,
+                        final_sample: false,
+                    };
+                    let mut guard = accounting
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if let Err(err) = guard.observe(sample) {
+                        tracing::warn!(%err, "failed to observe microagent streamed usage");
+                    }
+                }
+                ChatAttemptEvent::Event(ChatEvent::Usage(usage)) if !saw_raw_usage => {
+                    let total = if usage.total_tokens > 0 {
+                        u64::from(usage.total_tokens)
+                    } else {
+                        u64::from(usage.prompt_tokens.saturating_add(usage.completion_tokens))
+                    };
+                    let sample = UsageSample {
+                        charge: charge_id,
+                        seq: None,
+                        mode: MeterMode::Cumulative,
+                        origin: SampleOrigin::Provider,
+                        input: Some(u64::from(usage.prompt_tokens)),
+                        output: Some(u64::from(usage.completion_tokens)),
+                        total: Some(total),
+                        cached_tokens: None,
+                        final_sample: false,
+                    };
+                    let mut guard = accounting
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if let Err(err) = guard.observe(sample) {
+                        tracing::warn!(%err, "failed to observe microagent legacy usage");
+                    }
+                }
+                ChatAttemptEvent::Event(ChatEvent::Terminal(term)) => {
+                    terminal = Some(term);
+                    break;
+                }
+                ChatAttemptEvent::Event(_) => {}
             }
         }
 
-        let actual_cost = reported_tokens
-            .map(|tokens| u64::from(tokens).min(request.estimated_cost_micro))
-            .unwrap_or(request.estimated_cost_micro);
-        reservation.commit(actual_cost);
+        if let Some((err, delivery)) = stream_err {
+            let mut guard = accounting
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if delivery == crate::attempt::Delivery::NotSent && !flight.was_dispatched() {
+                let _ = guard.release_proven_unsent(flight, NotSentProof::prove_unsent());
+            } else if let Err(fin_err) = guard.finish(flight, delivery, None) {
+                tracing::warn!(%fin_err, "failed to finish microagent flight on error");
+            }
+            return Err(err);
+        }
+
+        let Some(term) = terminal else {
+            let delivery = if observed_output {
+                crate::attempt::Delivery::Partial
+            } else {
+                crate::attempt::Delivery::Unknown
+            };
+            let mut guard = accounting
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let _ = guard.finish(flight, delivery, None);
+            return Err(GatewayError::Network(
+                "microagent stream ended without terminal marker".to_owned(),
+            )
+            .into());
+        };
+        if term != ChatTerminal::Text {
+            let mut guard = accounting
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let _ = guard.finish(flight, crate::attempt::Delivery::Partial, None);
+            return Err(GatewayError::Network(format!(
+                "microagent stream ended with non-text terminal: {term:?}"
+            ))
+            .into());
+        }
+
+        {
+            let mut guard = accounting
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(raw) = last_raw_usage.take() {
+                let final_sample = UsageSample {
+                    charge: charge_id,
+                    seq: None,
+                    mode: MeterMode::Cumulative,
+                    origin: SampleOrigin::Provider,
+                    input: raw.prompt_tokens,
+                    output: raw.completion_tokens,
+                    total: raw.total_tokens,
+                    cached_tokens: raw.cached_tokens,
+                    final_sample: true,
+                };
+                if let Err(err) = guard.observe(final_sample) {
+                    tracing::warn!(%err, "failed to finalize microagent usage");
+                }
+            }
+            if let Err(err) = guard.finish(flight, crate::attempt::Delivery::Started, None) {
+                tracing::warn!(%err, "failed to finish microagent flight");
+            }
+        }
 
         Ok(parse_micro_report(&raw_text))
     }
@@ -806,12 +1129,12 @@ mod tests {
         let grants = SessionGrants::new();
         let file = ScopedFileId::new(&jail, &grants, "main.rs").unwrap();
         let access = Arc::new(ReadOnlyWorkspaceAccess::new(jail, grants));
-        let ledger = Arc::new(UsageLedger::new(4_000));
+        let ledger = Arc::new(UsageLedger::new(Tokens(4_000)));
 
         let payload = "{\"status\":\"ok\",\"summary\":\"Найден main\",\"findings\":[{\"path\":\"main.rs\",\"note\":\"точка входа\"}],\"uncertainties\":[]}";
         let escaped = serde_json::to_string(payload).unwrap();
         let sse = format!(
-            "data: {{\"choices\":[{{\"delta\":{{\"content\":{escaped}}}}}]}}\n\n\
+            "data: {{\"choices\":[{{\"delta\":{{\"content\":{escaped}}},\"finish_reason\":\"stop\"}}]}}\n\n\
              data: {{\"usage\":{{\"prompt_tokens\":100,\"completion_tokens\":40,\"total_tokens\":140}}}}\n\n\
              data: [DONE]\n\n"
         );
@@ -821,13 +1144,19 @@ mod tests {
         let runner = MicroAgentRunner::new(client, Arc::clone(&ledger), access);
 
         let goal = BoundedText::<MICRO_BOUNDED_TEXT_MAX>::new("Найди точку входа").unwrap();
-        let req = MicroAgentRequest::new(MicroTask::Explore, goal, vec![file], "deepseek", 500);
+        let req = MicroAgentRequest::new(
+            MicroTask::Explore,
+            goal,
+            vec![file],
+            "deepseek",
+            Tokens(500),
+        );
         let report = runner.run(req, None).await.unwrap();
         assert_eq!(report.status, "ok");
         assert_eq!(report.summary, "Найден main");
         assert_eq!(report.findings.len(), 1);
-        assert_eq!(ledger.snapshot().child_spent, 140);
-        assert_eq!(ledger.snapshot().child_reserved, 0);
+        assert_eq!(ledger.snapshot().child_spent, Tokens(140));
+        assert_eq!(ledger.snapshot().child_reserved, Tokens(0));
 
         let raw_http = handle.join().unwrap();
         let body_part = raw_http.split("\r\n\r\n").nth(1).unwrap();

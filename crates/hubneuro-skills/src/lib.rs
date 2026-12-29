@@ -2,11 +2,30 @@
 
 //! Встроенный каталог чистых универсальных скиллов и матчер под режим и задачу.
 
+pub mod audit;
 pub mod loader;
+pub mod resolver;
+pub mod source_reader;
 
+pub use audit::{
+    AUDIT_POLICY_REV, AuditFinding, AuditReport, AuditState, Disposition, ImportPreview,
+    ScreenedImport, Severity, SourceKind, Trust, audit_source, is_sensitive_or_invalid_screened,
+    preview_skill_import, screen_import,
+};
 pub use loader::{
-    LoadedSkill, MAX_EXTERNAL_SKILL_BYTES, MAX_EXTERNAL_SKILLS, SkillCatalog, SkillLoadError,
-    SkillSource, sha256_hex,
+    IdError, LoadedSkill, MAX_EXTERNAL_SKILL_BYTES, MAX_EXTERNAL_SKILLS, MAX_VISITED_ENTRIES,
+    MAX_VISITED_NAME_BYTES, SkillCatalog, SkillLoadError, SkillSource, ValidSkillId,
+    bundled_loaded_skills, load_external_skill_file, load_external_skill_file_audited,
+    load_skills_from_dir, load_skills_from_dir_audited, parse_external_id, sha256_hex,
+};
+pub use source_reader::{
+    FileIdentity, OsSourceReader, ReadFault, SourceDirEntry, SourceEntryKind, SourceReader,
+    SourceRel, SourceRoot, SourceSnapshot,
+};
+pub use resolver::{
+    Applied, Candidate, Omitted, Pick, RESERVED_BUILTIN_IDS, Resolution, ResolveInput, Scope,
+    SkillKey, Skip, Why, extract_explicit_intent, has_multiple_intents, is_reserved_builtin_id,
+    resolve_skills, validate_builtin_bundle,
 };
 
 use include_dir::{Dir, include_dir};
@@ -287,7 +306,7 @@ pub fn format_skills_context(skills: &[&Skill], max_chars: usize) -> String {
     out
 }
 
-fn format_skill_block(skill: &Skill) -> String {
+pub fn format_skill_block(skill: &Skill) -> String {
     format!("## {} (`{}`)\n{}", skill.title, skill.id, skill.body)
 }
 
@@ -403,6 +422,7 @@ fn parse_frontmatter_fields(
     lines: &[&str],
 ) -> Result<BTreeMap<String, FrontmatterValue>, SkillError> {
     let mut fields = BTreeMap::new();
+    let mut seen_keys = BTreeSet::new();
     let mut index = 0usize;
 
     while index < lines.len() {
@@ -423,6 +443,12 @@ fn parse_frontmatter_fields(
             return Err(SkillError::InvalidFrontmatter {
                 path: path.to_string(),
                 reason: format!("empty key in `{trimmed}`"),
+            });
+        }
+        if !seen_keys.insert(key.clone()) {
+            return Err(SkillError::InvalidFrontmatter {
+                path: path.to_string(),
+                reason: format!("duplicate frontmatter key `{key}`"),
             });
         }
         let value = raw_value.trim();
@@ -560,7 +586,7 @@ fn unquote(value: &str) -> String {
     value.to_string()
 }
 
-fn normalize_for_match(value: &str) -> String {
+pub(crate) fn normalize_for_match(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     let mut pending_space = false;
 
@@ -615,11 +641,11 @@ fn is_word_char(ch: char) -> bool {
     ch.is_alphanumeric() || ch == '_'
 }
 
-fn has_left_boundary(haystack: &str, start: usize) -> bool {
+pub(crate) fn has_left_boundary(haystack: &str, start: usize) -> bool {
     !haystack[..start].chars().next_back().is_some_and(is_word_char)
 }
 
-fn has_right_boundary(haystack: &str, end: usize) -> bool {
+pub(crate) fn has_right_boundary(haystack: &str, end: usize) -> bool {
     !haystack[end..].chars().next().is_some_and(is_word_char)
 }
 

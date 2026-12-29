@@ -12,7 +12,7 @@ use gpui_component::{
     h_flex, v_flex,
 };
 use gpui_kit_assets::IconName;
-use hubneuro_core::{CompletionStatus, FileReceipt, FileReceiptEntry, redact_secrets};
+use hubneuro_core::{CompletionStatus, FileReceipt, FileReceiptEntry, ReplyRef, UndoTarget, redact_secrets};
 
 use crate::helpers::{human_checkpoint_summary, ru_plural};
 use crate::theme;
@@ -215,6 +215,75 @@ pub fn multi_checkpoint_change_sets(receipts: &[FileReceipt]) -> BTreeMap<String
     }
     stats.retain(|_, (count, _)| *count >= 2);
     stats
+}
+
+/// Computes a strict last-reply Undo target from persisted receipts.
+///
+/// Only unreverted receipts matching `(reply.session, Some(reply.message))`
+/// where every file has a confirmed `after_sha256` qualify. Returns `None`
+/// when multiple groups exist, any matching group spans another message or
+/// contains unattached receipts, or any receipt lacks a verified hash.
+pub fn suggested_undo(reply: ReplyRef, receipts: &[FileReceipt]) -> Option<UndoTarget> {
+    let matching: Vec<&FileReceipt> = receipts
+        .iter()
+        .filter(|r| !r.undone && r.session_id == reply.session && r.message_id == Some(reply.message))
+        .collect();
+    if matching.is_empty() {
+        return None;
+    }
+    if matching
+        .iter()
+        .any(|r| r.files.is_empty() || r.files.iter().any(|f| f.after_sha256.is_none()))
+    {
+        return None;
+    }
+
+    if matching.len() == 1 {
+        let single = matching[0];
+        if let Some(cs_id) = single
+            .change_set_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            let foreign_member = receipts.iter().any(|r| {
+                !r.undone
+                    && r.change_set_id.as_deref().map(str::trim) == Some(cs_id)
+                    && r.checkpoint_id != single.checkpoint_id
+            });
+            if foreign_member {
+                return None;
+            }
+        }
+        return Some(UndoTarget::One(reply, single.checkpoint_id));
+    }
+
+    let first_cs = matching[0]
+        .change_set_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())?;
+    if matching
+        .iter()
+        .any(|r| r.change_set_id.as_deref().map(str::trim) != Some(first_cs))
+    {
+        return None;
+    }
+    let has_foreign_or_unattached = receipts.iter().any(|r| {
+        !r.undone
+            && r.change_set_id.as_deref().map(str::trim) == Some(first_cs)
+            && (r.session_id != reply.session || r.message_id != Some(reply.message))
+    });
+    if has_foreign_or_unattached {
+        return None;
+    }
+    let mut ids: Vec<i64> = matching.iter().map(|r| r.checkpoint_id).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.len() < 2 {
+        return None;
+    }
+    Some(UndoTarget::Group(reply, first_cs.to_owned(), ids))
 }
 
 /// Returns `(change_set_id, count)` for the newest `change_set_id` with `>= 2` unreverted checkpoints.
@@ -563,18 +632,18 @@ pub fn render_receipt_card(
                         .items_center()
                         .gap(px(8.))
                         .child(
-                            Button::new(SharedString::from(format!("receipt-force-{cp_id}")))
-                                .primary()
-                                .label("Всё равно откатить")
-                                .disabled(busy)
-                                .on_click(on_force_undo),
-                        )
-                        .child(
                             Button::new(SharedString::from(format!("receipt-keep-{cp_id}")))
-                                .outline()
+                                .primary()
                                 .label("Оставить мои правки")
                                 .disabled(busy)
                                 .on_click(on_keep_edits),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("receipt-force-{cp_id}")))
+                                .outline()
+                                .label("Всё равно откатить")
+                                .disabled(busy)
+                                .on_click(on_force_undo),
                         ),
                 ),
         );
@@ -788,5 +857,46 @@ mod tests {
             completion_badge_detail(CompletionStatus::Verified, Some("   "), None),
             None
         );
+    }
+
+    #[test]
+    fn suggested_undo_binds_strictly_to_last_reply_and_complete_groups() {
+        let reply_a = ReplyRef {
+            session: 1,
+            message: 10,
+            workspace: std::path::PathBuf::from("/tmp/ws"),
+            epoch: 2,
+        };
+        let reply_b = ReplyRef {
+            message: 11,
+            ..reply_a.clone()
+        };
+
+        let mut a1 = sample_receipt(1, Some(10), false);
+        a1.change_set_id = Some("cs-a".to_owned());
+        let mut a2 = sample_receipt(2, Some(10), false);
+        a2.change_set_id = Some("cs-a".to_owned());
+
+        // Turn B without edits never inherits Turn A's Undo target.
+        assert_eq!(suggested_undo(reply_b, &[a1.clone(), a2.clone()]), None);
+        assert_eq!(
+            suggested_undo(reply_a.clone(), &[a2.clone(), a1.clone()]),
+            Some(UndoTarget::Group(reply_a.clone(), "cs-a".to_owned(), vec![1, 2]))
+        );
+
+        // Mixed message_id inside the same change_set invalidates suggestion Undo.
+        let mut leaked = a2.clone();
+        leaked.message_id = Some(99);
+        assert_eq!(suggested_undo(reply_a.clone(), &[a1.clone(), leaked]), None);
+
+        // Missing after_sha256 invalidates suggestion Undo.
+        let mut incomplete = a1.clone();
+        incomplete.files[0].after_sha256 = None;
+        assert_eq!(suggested_undo(reply_a.clone(), &[incomplete]), None);
+
+        // Two distinct groups under one reply are ambiguous -> None.
+        let mut g2 = sample_receipt(3, Some(10), false);
+        g2.change_set_id = Some("cs-b".to_owned());
+        assert_eq!(suggested_undo(reply_a, &[a1, a2, g2]), None);
     }
 }

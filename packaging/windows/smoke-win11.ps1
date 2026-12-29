@@ -20,11 +20,16 @@
 #>
 [CmdletBinding()]
 param(
+    [ValidateSet("Acceptance", "Quick")]
+    [string]$Mode = "Acceptance",
+    [ValidateSet("LabTwoExe", "ReleaseWithNotices")]
+    [string]$PackageContract = "LabTwoExe",
     [string]$ArchivePath = "",
     [string]$InstallerPath = "",
     [string]$ExtractedDir = "",
     [string]$ChecksumsPath = "",
     [string]$FixtureV7DbPath = "",
+    [string]$SummaryPath = "",
     [ValidateRange(2, 60)]
     [int]$LaunchTimeoutSeconds = 6,
     [switch]$Headless
@@ -33,6 +38,29 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+
+$script:ExpectedSkillIds = @(
+    "app-starter",
+    "coding-helper",
+    "copywriting-ru",
+    "docs-summary",
+    "folder-organizer",
+    "general-assistant",
+    "media-creator",
+    "script-automation",
+    "sql-databases",
+    "table-analysis",
+    "task-planning",
+    "telegram-bot",
+    "testing-debug",
+    "web-landing",
+    "web-research"
+)
+$script:SummaryChecks = New-Object System.Collections.Generic.List[object]
+$script:SummaryArtifacts = New-Object System.Collections.Generic.List[object]
+$script:SawHeadlessOrNonInteractive = $false
+$script:RunStatus = "failed"
+$script:RunError = ""
 
 # Deterministic synthetic SQLite v7 fixture (full v1..v7 schema matching storage.rs, page_size=1024):
 # - session #1: "Лабораторная сессия v7"
@@ -62,6 +90,36 @@ function Assert-Condition {
     }
 }
 
+function Add-SummaryCheck {
+    param(
+        [string]$Name,
+        [string]$Status,
+        [string]$Detail
+    )
+    $safeDetail = Sanitize-SummaryText -Text $Detail
+    $script:SummaryChecks.Add([pscustomobject]@{
+        name   = $Name
+        status = $Status
+        detail = $safeDetail
+    }) | Out-Null
+}
+
+function Sanitize-SummaryText {
+    param(
+        [string]$Text
+    )
+    if ($null -eq $Text) { return "" }
+    $clean = $Text
+    foreach ($secretLike in @($env:USERPROFILE, $env:LOCALAPPDATA, $env:APPDATA, $env:COMPUTERNAME, $env:USERNAME)) {
+        if (-not [string]::IsNullOrEmpty($secretLike) -and $secretLike.Length -ge 2) {
+            $clean = $clean.Replace($secretLike, "<redacted>")
+        }
+    }
+    $altPrefix = 'sk-' + 'or-' + 'v1-'
+    $clean = [regex]::Replace($clean, "(hub_sk_[0-9a-fA-F]{12,}|Bearer\s+[A-Za-z0-9._\-]{16,}|$altPrefix|-----BEGIN [A-Z ]*PRIVATE KEY-----)", "<redacted-secret>")
+    return $clean
+}
+
 function Assert-NoSecrets {
     param(
         [string]$Text,
@@ -72,12 +130,56 @@ function Assert-NoSecrets {
     Assert-Condition (-not [regex]::IsMatch($Text, $secretPattern)) "Secret-like token detected in $Label"
 }
 
+function Invoke-ProcessCaptured {
+    param(
+        [string]$FilePath,
+        [string[]]$Arguments,
+        [string]$Label
+    )
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $FilePath
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+    $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+    $quoted = foreach ($arg in $Arguments) {
+        if ($arg -match '[\s"]') {
+            '"' + ($arg -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"'
+        }
+        else {
+            $arg
+        }
+    }
+    $psi.Arguments = ($quoted -join ' ')
+
+    $proc = New-Object System.Diagnostics.Process
+    $proc.StartInfo = $psi
+    $null = $proc.Start()
+    $stdout = $proc.StandardOutput.ReadToEnd()
+    $stderr = $proc.StandardError.ReadToEnd()
+    $proc.WaitForExit()
+    $code = $proc.ExitCode
+
+    # Scan BOTH streams for secrets BEFORE any error throw or log output.
+    Assert-NoSecrets -Text $stdout -Label "$Label (stdout)"
+    Assert-NoSecrets -Text $stderr -Label "$Label (stderr)"
+
+    return [pscustomobject]@{
+        ExitCode = $code
+        StdOut   = $stdout
+        StdErr   = $stderr
+    }
+}
+
 function Resolve-ExpectedHash {
     param(
         [string]$SumsFile,
         [string]$FileName
     )
     $lines = Get-Content -LiteralPath $SumsFile -Encoding UTF8
+    $matchesList = New-Object System.Collections.Generic.List[string]
     foreach ($line in $lines) {
         $trimmed = $line.Trim()
         if ($trimmed -eq "") {
@@ -85,30 +187,54 @@ function Resolve-ExpectedHash {
         }
         $match = [regex]::Match($trimmed, '^([0-9a-fA-F]{64})\s+\*?(.+)$')
         if ($match.Success) {
-            $entryName = [System.IO.Path]::GetFileName($match.Groups[2].Value.Trim())
-            if ($entryName.Equals($FileName, [System.StringComparison]::OrdinalIgnoreCase)) {
-                return $match.Groups[1].Value.ToLowerInvariant()
+            $rawEntry = $match.Groups[2].Value.Trim() -replace '^\./', '' -replace '^\.\\', ''
+            # Exact filename match only (reject directory prefixes / basename collisions).
+            if ($rawEntry.Equals($FileName, [System.StringComparison]::OrdinalIgnoreCase)) {
+                $matchesList.Add($match.Groups[1].Value.ToLowerInvariant()) | Out-Null
             }
         }
     }
-    throw "SMOKE_FAIL: Hash entry for '$FileName' not found in '$SumsFile'"
+    if ($matchesList.Count -eq 0) {
+        throw "SMOKE_FAIL: Exact hash entry for '$FileName' not found in '$SumsFile'"
+    }
+    if ($matchesList.Count -gt 1) {
+        throw "SMOKE_FAIL: Duplicate hash entries ($($matchesList.Count)) for '$FileName' in '$SumsFile'"
+    }
+    return $matchesList[0]
 }
 
-function Test-Sha256IfProvided {
+function Test-ArtifactChecksumAndSize {
     param(
         [string]$FilePath,
-        [string]$SumsPath
+        [string]$SumsPath,
+        [string]$Kind,
+        [long]$MinBytes,
+        [long]$MaxBytes
     )
-    if ($SumsPath -eq "") {
-        Write-Host "[WARN] -ChecksumsPath not provided; skipping SHA-256 verification for $([System.IO.Path]::GetFileName($FilePath))"
-        return
-    }
-    $resolvedSums = (Resolve-Path -LiteralPath $SumsPath).Path
-    $fileName = [System.IO.Path]::GetFileName($FilePath)
-    $expectedHash = Resolve-ExpectedHash -SumsFile $resolvedSums -FileName $fileName
+    $item = Get-Item -LiteralPath $FilePath
+    $fileName = $item.Name
+    Assert-Condition ($item.Length -ge $MinBytes -and $item.Length -le $MaxBytes) "Artifact $fileName size $($item.Length) outside allowed range [$MinBytes, $MaxBytes]"
     $actualHash = (Get-FileHash -LiteralPath $FilePath -Algorithm SHA256).Hash.ToLowerInvariant()
-    Assert-Condition ($actualHash -eq $expectedHash) "SHA-256 mismatch for $fileName (expected $expectedHash, got $actualHash)"
-    Write-Host "[OK] SHA-256 verified: $fileName ($actualHash)"
+    if ($SumsPath -eq "") {
+        Assert-Condition ($Mode -ne "Acceptance") "Acceptance mode requires -ChecksumsPath for $fileName"
+        Write-Host "[WARN] -ChecksumsPath not provided (Quick mode); skipping SHA-256 verification for $fileName"
+        Add-SummaryCheck -Name "checksum:$Kind" -Status "skipped" -Detail "Quick mode without ChecksumsPath"
+    }
+    else {
+        $resolvedSums = (Resolve-Path -LiteralPath $SumsPath).Path
+        $expectedHash = Resolve-ExpectedHash -SumsFile $resolvedSums -FileName $fileName
+        Assert-Condition ($actualHash -eq $expectedHash) "SHA-256 mismatch for $fileName (expected $expectedHash, got $actualHash)"
+        Write-Host "[OK] SHA-256 verified: $fileName ($actualHash)"
+        Add-SummaryCheck -Name "checksum:$Kind" -Status "pass" -Detail "sha256 exact unique match"
+    }
+    $script:SummaryArtifacts.Add([pscustomobject]@{
+        kind             = $Kind
+        file_name        = $fileName
+        size_bytes       = [long]$item.Length
+        sha256           = $actualHash
+        signature_status = "pending"
+    }) | Out-Null
+    return $actualHash
 }
 
 function Test-SmartScreenAndDefender {
@@ -154,6 +280,13 @@ function Test-SmartScreenAndDefender {
     if ($null -ne $zoneStream) {
         Write-Host "[INFO] Zone.Identifier ADS present on $Label (read-only check; not auto-unblocked)"
     }
+    $leaf = [System.IO.Path]::GetFileName($FilePath)
+    foreach ($art in $script:SummaryArtifacts) {
+        if ($art.file_name -eq $leaf) {
+            $art.signature_status = $status
+        }
+    }
+    Add-SummaryCheck -Name "signature:$Label" -Status $(if ($status -eq "Valid") { "pass" } else { "warn" }) -Detail $status
 }
 
 function Expand-GzipBase64ToFile {
@@ -222,26 +355,28 @@ function Test-BytesEqual {
 function Invoke-DoctorAndParse {
     param(
         [string]$CliExe,
-        [string]$DbPath
+        [string]$DbPath,
+        [string]$Label = "doctor"
     )
-    $output = (& $CliExe doctor --json --db-path $DbPath 2>&1 | Out-String)
-    $exitCode = $LASTEXITCODE
-    Assert-Condition ($exitCode -in @(0, 1)) "hub.exe doctor --json exited unexpectedly with code $exitCode`n$output"
-    Assert-NoSecrets -Text $output -Label "hub.exe doctor --json"
+    $res = Invoke-ProcessCaptured -FilePath $CliExe -Arguments @("doctor", "--json", "--db-path", $DbPath) -Label $Label
+    $exitCode = $res.ExitCode
+    $stdout = $res.StdOut
+    if ($exitCode -notin @(0, 1)) {
+        throw "SMOKE_FAIL: [$Label] hub.exe doctor --json exited unexpectedly with code $exitCode (stderr_len=$($res.StdErr.Length))"
+    }
     try {
-        $json = $output | ConvertFrom-Json
+        $json = $stdout | ConvertFrom-Json
     }
     catch {
-        throw "SMOKE_FAIL: hub.exe doctor --json produced invalid JSON: $($_.Exception.Message)`n$output"
+        throw "SMOKE_FAIL: [$Label] hub.exe doctor --json produced invalid JSON (exit=$exitCode, stderr_len=$($res.StdErr.Length))"
     }
-    Assert-Condition ($json.PSObject.Properties.Name -contains "checks") "hub.exe doctor --json missing checks property"
-    Assert-Condition ($json.checks -is [System.Array]) "hub.exe doctor --json checks property is not an array"
-    Assert-Condition ($json.PSObject.Properties.Name -contains "schema_version") "hub.exe doctor --json missing schema_version property"
-    Assert-Condition ($json.schema_version -ge 1) "hub.exe doctor --json invalid schema_version"
+    Assert-Condition ($json.PSObject.Properties.Name -contains "checks") "[$Label] hub.exe doctor --json missing checks property"
+    Assert-Condition ($json.checks -is [System.Array]) "[$Label] hub.exe doctor --json checks property is not an array"
+    Assert-Condition ($json.PSObject.Properties.Name -contains "schema_version") "[$Label] hub.exe doctor --json missing schema_version property"
+    Assert-Condition ($json.schema_version -ge 1) "[$Label] hub.exe doctor --json invalid schema_version"
     return [pscustomobject]@{
         ExitCode = $exitCode
         Json     = $json
-        Raw      = $output
     }
 }
 
@@ -255,33 +390,60 @@ function Test-AppRuntimeAndLog {
         [int]$TimeoutSeconds,
         [switch]$IsHeadless
     )
-    $appExe = Join-Path $StageDir "hubneuro-app.exe"
+    $appExe = Join-Path $StageDir "HubNeuro.exe"
     $cliExe = Join-Path $StageDir "hub.exe"
-    Assert-Condition (Test-Path -LiteralPath $appExe) "[$Label] Missing hubneuro-app.exe in $StageDir"
-    Assert-Condition (Test-Path -LiteralPath $cliExe) "[$Label] Missing hub.exe in $StageDir"
+    $hasCli = Test-Path -LiteralPath $cliExe
+    Assert-Condition (Test-Path -LiteralPath $appExe) "[$Label] Missing HubNeuro.exe in $StageDir"
 
-    Test-SmartScreenAndDefender -FilePath $appExe -Label "$Label/hubneuro-app.exe"
-    Test-SmartScreenAndDefender -FilePath $cliExe -Label "$Label/hub.exe"
+    Test-SmartScreenAndDefender -FilePath $appExe -Label "$Label/HubNeuro.exe"
+    if ($hasCli) {
+        Test-SmartScreenAndDefender -FilePath $cliExe -Label "$Label/hub.exe"
+    }
 
     New-Item -ItemType Directory -Force -Path $IsoLocalAppData, $IsoAppData, $IsoUserProfile | Out-Null
     $env:LOCALAPPDATA = $IsoLocalAppData
     $env:APPDATA = $IsoAppData
     $env:USERPROFILE = $IsoUserProfile
 
-    # 1. Verify CLI skills output (UTF-8 Cyrillic).
-    $skillsOutput = (& $cliExe skills 2>&1 | Out-String)
-    $skillsExit = $LASTEXITCODE
-    Assert-Condition ($skillsExit -eq 0) "[$Label] hub.exe skills exited with code $skillsExit"
-    Assert-Condition ($skillsOutput -match "Встроенные скиллы") "[$Label] hub.exe skills output missing Russian header"
-    Assert-NoSecrets -Text $skillsOutput -Label "$Label/hub.exe skills"
-    Write-Host "[OK] [$Label] hub.exe skills passed (exit 0)"
+    # 1. Verify CLI skills output (UTF-8 Cyrillic + exact 15 expected skill IDs) when hub.exe is present.
+    if ($hasCli) {
+        $skillsRes = Invoke-ProcessCaptured -FilePath $cliExe -Arguments @("skills") -Label "$Label/skills"
+        Assert-Condition ($skillsRes.ExitCode -eq 0) "[$Label] hub.exe skills exited with code $($skillsRes.ExitCode)"
+        $skillsOutput = $skillsRes.StdOut
+        Assert-Condition ($skillsOutput -match "Встроенные скиллы \(15\):") "[$Label] hub.exe skills header must report exactly 15 bundled skills"
+        foreach ($skillId in $script:ExpectedSkillIds) {
+            $idPattern = '(?m)(^|\s|[(\[`])' + [regex]::Escape($skillId) + '($|\s|[)\]`:])'
+            Assert-Condition ([regex]::IsMatch($skillsOutput, $idPattern)) "[$Label] hub.exe skills missing expected skill ID '$skillId'"
+        }
+        Add-SummaryCheck -Name "skills:$Label" -Status "pass" -Detail "15/15 expected skill IDs verified"
+        Write-Host "[OK] [$Label] hub.exe skills passed (15/15 expected IDs, exit 0)"
 
-    # 2. Verify CLI doctor --json on an isolated database path.
-    $dbDir = Join-Path $IsoAppData "hubneuro"
-    New-Item -ItemType Directory -Force -Path $dbDir | Out-Null
-    $testDb = Join-Path $dbDir "state.db"
-    $doctor = Invoke-DoctorAndParse -CliExe $cliExe -DbPath $testDb
-    Write-Host "[OK] [$Label] hub.exe doctor --json passed (exit $($doctor.ExitCode), checks=$($doctor.Json.checks.Count))"
+        # 2a. Negative clean-start doctor check on non-existent state.db (must report db_missing, NOT db_ok).
+        $dbDir = Join-Path $IsoAppData "hubneuro"
+        New-Item -ItemType Directory -Force -Path $dbDir | Out-Null
+        $missingDb = Join-Path $dbDir "missing-clean-start.db"
+        if (Test-Path -LiteralPath $missingDb) {
+            Remove-Item -LiteralPath $missingDb -Force
+        }
+        $cleanDoctor = Invoke-DoctorAndParse -CliExe $cliExe -DbPath $missingDb -Label "$Label/doctor-clean"
+        $cleanSqlite = $cleanDoctor.Json.checks | Where-Object { $_.id -eq "sqlite" } | Select-Object -First 1
+        Assert-Condition ($null -ne $cleanSqlite) "[$Label] clean-start doctor missing sqlite check"
+        Assert-Condition ($cleanSqlite.code -eq "db_missing") "[$Label] clean-start doctor must report db_missing for non-existent DB (got code='$($cleanSqlite.code)', status='$($cleanSqlite.status)')"
+        Add-SummaryCheck -Name "doctor_clean:$Label" -Status "pass" -Detail "sqlite=db_missing on clean start"
+        Write-Host "[OK] [$Label] clean-start doctor --json reported sqlite code=db_missing (not mistaken for db_ok)"
+
+        # 2b. Verify positive doctor check only when a real pre-existing closed DB is present.
+        $existingDb = Join-Path $dbDir "state.db"
+        if (Test-Path -LiteralPath $existingDb) {
+            $preDoctor = Invoke-DoctorAndParse -CliExe $cliExe -DbPath $existingDb -Label "$Label/doctor-existing"
+            $preSqlite = $preDoctor.Json.checks | Where-Object { $_.id -eq "sqlite" } | Select-Object -First 1
+            Assert-Condition ($preDoctor.ExitCode -eq 0) "[$Label] doctor on existing DB exited $($preDoctor.ExitCode)"
+            Assert-Condition ($null -ne $preSqlite -and $preSqlite.status -eq "pass" -and $preSqlite.code -eq "db_ok") "[$Label] doctor on existing DB must return pass/db_ok"
+            Assert-Condition ($preSqlite.message_ru -match "v9" -and $preSqlite.message_ru -match "quick_check") "[$Label] doctor on existing DB missing v9/quick_check confirmation"
+            Add-SummaryCheck -Name "doctor_existing:$Label" -Status "pass" -Detail "sqlite=pass/db_ok (v9, quick_check)"
+            Write-Host "[OK] [$Label] doctor --json verified existing closed DB (pass/db_ok, v9, quick_check)"
+        }
+    }
 
     # 3. Launch GUI from Cyrillic path with spaces.
     $sessionId = (Get-Process -Id $PID).SessionId
@@ -290,13 +452,17 @@ function Test-AppRuntimeAndLog {
     try {
         $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
         if ($IsHeadless) {
-            Write-Host "[WARN] [$Label] -Headless specified: skipping MainWindowHandle/title verification (startup stability and app.log checks still enforced)"
+            $script:SawHeadlessOrNonInteractive = $true
+            Write-Host "[WARN] [$Label] -Headless specified: skipping MainWindowHandle/title verification (Acceptance mode will NOT return WIN11_SMOKE_OK)"
+            Add-SummaryCheck -Name "gui_window:$Label" -Status "headless_skipped" -Detail "explicit -Headless"
             Start-Sleep -Seconds $TimeoutSeconds
             $guiProcess.Refresh()
             Assert-Condition (-not $guiProcess.HasExited) "[$Label] hubneuro-app.exe exited prematurely with code $($guiProcess.ExitCode)"
         }
         elseif (-not $hasInteractiveDesktop) {
-            Write-Host "[WARN] [$Label] Non-interactive desktop detected (UserInteractive=$([Environment]::UserInteractive), SessionId=$sessionId): MainWindowHandle verification skipped. Pass -Headless explicitly in CI or run interactively on Windows 11."
+            $script:SawHeadlessOrNonInteractive = $true
+            Write-Host "[WARN] [$Label] Non-interactive desktop detected (UserInteractive=$([Environment]::UserInteractive), SessionId=$sessionId): MainWindowHandle verification skipped (Acceptance mode will NOT return WIN11_SMOKE_OK)."
+            Add-SummaryCheck -Name "gui_window:$Label" -Status "headless_skipped" -Detail "non-interactive session"
             Start-Sleep -Seconds $TimeoutSeconds
             $guiProcess.Refresh()
             Assert-Condition (-not $guiProcess.HasExited) "[$Label] hubneuro-app.exe exited prematurely with code $($guiProcess.ExitCode)"
@@ -317,6 +483,7 @@ function Test-AppRuntimeAndLog {
                 }
             }
             Assert-Condition $windowVerified "[$Label] hubneuro-app.exe did not present a visible 'HubNeuro' window within ${TimeoutSeconds}s (MainWindowHandle=$windowHandle, MainWindowTitle='$windowTitle')"
+            Add-SummaryCheck -Name "gui_window:$Label" -Status "pass" -Detail "visible HubNeuro window verified"
             Write-Host "[OK] [$Label] GUI window verified (HWND=0x$($windowHandle.ToInt64().ToString('X')), Title='$windowTitle', PID=$($guiProcess.Id))"
             Start-Sleep -Seconds 2
             $guiProcess.Refresh()
@@ -341,17 +508,31 @@ function Test-AppRuntimeAndLog {
         }
     }
 
-    # 4. Inspect startup diagnostics log (DX11 + OS + no panics/secrets).
+    # 4. Inspect structured JSONL startup diagnostics log (DX11 + OS + no panics/secrets).
     $logPath = Join-Path $IsoLocalAppData "HubNeuro\logs\app.log"
     Assert-Condition (Test-Path -LiteralPath $logPath) "[$Label] Startup log not created at $logPath"
+    $logLines = @(Get-Content -LiteralPath $logPath -Encoding UTF8 | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    $events = @()
+    foreach ($ln in $logLines) {
+        try {
+            $obj = $ln | ConvertFrom-Json -ErrorAction Stop
+            if ($obj.schema -eq 1) { $events += $obj }
+        }
+        catch {
+            throw "SMOKE_FAIL: [$Label] app.log contains non-JSONL line"
+        }
+    }
+    $startupEvt = $events | Where-Object { $_.event -eq "startup" } | Select-Object -First 1
+    Assert-Condition ($null -ne $startupEvt) "[$Label] app.log missing typed startup event"
+    Assert-Condition ($startupEvt.os -eq "windows") "[$Label] app.log startup os must be windows"
+    Assert-Condition ($startupEvt.graphics_backend -eq "dx11") "[$Label] app.log startup graphics_backend must be dx11"
+    $panicEvt = $events | Where-Object { $_.event -eq "panic_observed" } | Select-Object -First 1
+    Assert-Condition ($null -eq $panicEvt) "[$Label] panic_observed event detected in app.log"
     $logText = Get-Content -LiteralPath $logPath -Raw -Encoding UTF8
-    Assert-Condition ($logText -match "startup version=") "[$Label] app.log missing startup version line"
-    Assert-Condition ($logText -match "os=windows") "[$Label] app.log missing os=windows"
-    Assert-Condition ($logText -match "backend=dx11") "[$Label] app.log missing backend=dx11"
-    Assert-Condition ($logText -notmatch "(?i)panicked at") "[$Label] Panic detected in app.log"
     Assert-NoSecrets -Text $logText -Label "$Label/app.log"
 
-    if ($logText -match "gpu_window_initialized") {
+    $gpuEvt = $events | Where-Object { $_.event -eq "gpu_window_initialized" } | Select-Object -First 1
+    if ($null -ne $gpuEvt) {
         Write-Host "[OK] [$Label] GPU window initialization recorded in app.log"
     }
     else {
@@ -382,26 +563,33 @@ function Test-MigrationRollbackAndUndo {
     $verBefore = Get-SqliteUserVersion -DbPath $validDb
     Assert-Condition ($verBefore -eq 7) "Expected synthetic fixture user_version=7 before migration, got $verBefore"
 
-    $doctorOk = Invoke-DoctorAndParse -CliExe $CliExe -DbPath $validDb
+    # Trigger explicit forward migration via normal Storage::open (hub.exe history),
+    # because `hub.exe doctor --json` is strictly read-only (`Phase 13E`).
+    $migrateRes = Invoke-ProcessCaptured -FilePath $CliExe -Arguments @("history", "--db-path", $validDb) -Label "migration-v7-to-v9-open"
+    Assert-Condition ($migrateRes.ExitCode -eq 0) "hub.exe history failed while migrating v7->v9 (exit $($migrateRes.ExitCode))"
+
+    $doctorOk = Invoke-DoctorAndParse -CliExe $CliExe -DbPath $validDb -Label "migration-v7-to-v9"
     $sqliteCheck = $doctorOk.Json.checks | Where-Object { $_.id -eq "sqlite" } | Select-Object -First 1
+    Assert-Condition ($doctorOk.ExitCode -eq 0) "hub.exe doctor --json exited $($doctorOk.ExitCode) after v7->v9 migration"
     Assert-Condition ($null -ne $sqliteCheck) "hub.exe doctor --json missing sqlite check after v7->v9 migration"
-    Assert-Condition ($sqliteCheck.status -eq "pass") "Expected sqlite status=pass after v7->v9 migration, got '$($sqliteCheck.status)' ($($sqliteCheck.message_ru))"
+    Assert-Condition ($sqliteCheck.status -eq "pass") "Expected sqlite status=pass after v7->v9 migration, got '$($sqliteCheck.status)'"
     Assert-Condition ($sqliteCheck.code -eq "db_ok") "Expected sqlite code=db_ok after v7->v9 migration, got '$($sqliteCheck.code)'"
-    Assert-Condition ($sqliteCheck.message_ru -match "v9") "Expected sqlite message_ru to report schema v9, got '$($sqliteCheck.message_ru)'"
+    Assert-Condition ($sqliteCheck.message_ru -match "v9") "Expected sqlite message_ru to report schema v9"
+    Assert-Condition ($sqliteCheck.message_ru -match "quick_check") "Expected sqlite message_ru to confirm quick_check"
     $verAfter = Get-SqliteUserVersion -DbPath $validDb
     Assert-Condition ($verAfter -eq 9) "Expected user_version=9 after migration, got $verAfter"
+    Add-SummaryCheck -Name "sqlite_migration_v7_v9" -Status "pass" -Detail "v7->v9, pass/db_ok, quick_check"
     Write-Host "[OK] SQLite migration v7 -> v9 verified (user_version $verBefore -> $verAfter, quick_check ok)"
 
     if ($usingEmbedded) {
-        $historyOut = (& $CliExe history --db-path $validDb 2>&1 | Out-String)
-        $historyExit = $LASTEXITCODE
-        Assert-Condition ($historyExit -eq 0) "hub.exe history failed after v7->v9 migration (exit $historyExit): $historyOut"
-        Assert-Condition ($historyOut -match "Лабораторная сессия v7") "Migrated session missing from hub.exe history: $historyOut"
+        $historyRes = Invoke-ProcessCaptured -FilePath $CliExe -Arguments @("history", "--db-path", $validDb) -Label "migration-history"
+        Assert-Condition ($historyRes.ExitCode -eq 0) "hub.exe history failed after v7->v9 migration (exit $($historyRes.ExitCode))"
+        Assert-Condition ($historyRes.StdOut -match "Лабораторная сессия v7") "Migrated session missing from hub.exe history"
 
-        $receiptsOut = (& $CliExe receipts --db-path $validDb 2>&1 | Out-String)
-        $receiptsExit = $LASTEXITCODE
-        Assert-Condition ($receiptsExit -eq 0) "hub.exe receipts failed after v7->v9 migration (exit $receiptsExit): $receiptsOut"
-        Assert-Condition ($receiptsOut -match "a\.txt") "Migrated checkpoint receipt missing from hub.exe receipts: $receiptsOut"
+        $receiptsRes = Invoke-ProcessCaptured -FilePath $CliExe -Arguments @("receipts", "--db-path", $validDb) -Label "migration-receipts"
+        Assert-Condition ($receiptsRes.ExitCode -eq 0) "hub.exe receipts failed after v7->v9 migration (exit $($receiptsRes.ExitCode))"
+        Assert-Condition ($receiptsRes.StdOut -match "a\.txt") "Migrated checkpoint receipt missing from hub.exe receipts"
+        Add-SummaryCheck -Name "migrated_history_receipts" -Status "pass" -Detail "session and receipt preserved"
         Write-Host "[OK] Migrated v9 history and receipts preserved"
 
         # C. CLI Undo conflict refusal + clean Undo with byte-exact CRLF preservation.
@@ -410,27 +598,27 @@ function Test-MigrationRollbackAndUndo {
         $targetFile = Join-Path $wsDir "a.txt"
 
         [System.IO.File]::WriteAllBytes($targetFile, $ExpectedManualBytes)
-        $conflictOut = (& $CliExe undo 1 --workspace $wsDir --db-path $validDb 2>&1 | Out-String)
-        $conflictExit = $LASTEXITCODE
-        Assert-Condition ($conflictExit -ne 0) "Expected non-zero exit when undoing over manual edit, got 0: $conflictOut"
-        Assert-Condition ($conflictOut -match "изменён вручную") "Expected conflict message from hub.exe undo, got: $conflictOut"
+        $conflictRes = Invoke-ProcessCaptured -FilePath $CliExe -Arguments @("undo", "1", "--workspace", $wsDir, "--db-path", $validDb) -Label "undo-conflict"
+        Assert-Condition ($conflictRes.ExitCode -ne 0) "Expected non-zero exit when undoing over manual edit, got 0"
+        Assert-Condition (($conflictRes.StdOut + "`n" + $conflictRes.StdErr) -match "изменён вручную") "Expected conflict message from hub.exe undo"
         $afterConflictBytes = [System.IO.File]::ReadAllBytes($targetFile)
         Assert-Condition (Test-BytesEqual -Left $afterConflictBytes -Right $ExpectedManualBytes) "Manual edit was overwritten on conflict!"
+        Add-SummaryCheck -Name "cli_undo_conflict" -Status "pass" -Detail "refused overwrite, disk untouched"
         Write-Host "[OK] CLI Undo conflict protection verified (disk untouched)"
 
         [System.IO.File]::WriteAllBytes($targetFile, $ExpectedAfterBytes)
-        $undoOut = (& $CliExe undo 1 --workspace $wsDir --db-path $validDb 2>&1 | Out-String)
-        $undoExit = $LASTEXITCODE
-        Assert-Condition ($undoExit -eq 0) "Expected exit 0 for clean hub.exe undo, got $undoExit`: $undoOut"
+        $undoRes = Invoke-ProcessCaptured -FilePath $CliExe -Arguments @("undo", "1", "--workspace", $wsDir, "--db-path", $validDb) -Label "undo-clean"
+        Assert-Condition ($undoRes.ExitCode -eq 0) "Expected exit 0 for clean hub.exe undo, got $($undoRes.ExitCode)"
         $restoredBytes = [System.IO.File]::ReadAllBytes($targetFile)
         Assert-Condition (Test-BytesEqual -Left $restoredBytes -Right $ExpectedBeforeBytes) "Restored file did not preserve exact CRLF bytes!"
+        Add-SummaryCheck -Name "cli_undo_crlf" -Status "pass" -Detail "byte-exact CRLF restored"
         Write-Host "[OK] CLI Undo clean restore verified (CRLF preserved byte-for-byte)"
     }
     else {
         Write-Host "[INFO] Custom -FixtureV7DbPath supplied: skipping built-in session/receipt/undo fixture assertions"
     }
 
-    # B. Failed v7 -> v9 migration must roll back transactionally to v7 and recover cleanly from .bak.
+    # B. Failed v7 -> v9 migration must roll back transactionally to v7 with code=db_open_failed.
     $failDb = Join-Path $WorkDir "broken-v7.db"
     $failBackup = "$failDb.v7.bak"
     Expand-GzipBase64ToFile -Base64Text $EmbeddedFailV7GzipBase64 -OutputPath $failDb
@@ -439,24 +627,70 @@ function Test-MigrationRollbackAndUndo {
     $failVerBefore = Get-SqliteUserVersion -DbPath $failDb
     Assert-Condition ($failVerBefore -eq 7) "Expected broken v7 fixture user_version=7, got $failVerBefore"
 
-    $doctorFail = Invoke-DoctorAndParse -CliExe $CliExe -DbPath $failDb
+    # Trigger attempted migration via normal Storage::open; it must fail and roll back to v7.
+    $failOpenRes = Invoke-ProcessCaptured -FilePath $CliExe -Arguments @("history", "--db-path", $failDb) -Label "migration-fail-v7-open"
+    Assert-Condition ($failOpenRes.ExitCode -ne 0) "Expected non-zero exit from hub.exe history on broken v7 migration, got 0"
+    $failOpenVer = Get-SqliteUserVersion -DbPath $failDb
+    Assert-Condition ($failOpenVer -eq 7) "Broken v7->v9 migration via Storage::open did not roll back user_version (got $failOpenVer)!"
+
+    # Read-only doctor must report fail/db_open_failed without mutating the v7 file.
+    $doctorFail = Invoke-DoctorAndParse -CliExe $CliExe -DbPath $failDb -Label "migration-fail-v7"
     $failSqliteCheck = $doctorFail.Json.checks | Where-Object { $_.id -eq "sqlite" } | Select-Object -First 1
     Assert-Condition ($doctorFail.ExitCode -eq 1) "Expected exit 1 on failed v7->v9 migration, got $($doctorFail.ExitCode)"
-    Assert-Condition ($null -ne $failSqliteCheck -and $failSqliteCheck.status -eq "fail") "Expected sqlite status=fail on broken v7 migration"
+    Assert-Condition ($null -ne $failSqliteCheck) "Missing sqlite check on broken v7 migration"
+    Assert-Condition ($failSqliteCheck.status -eq "fail") "Expected sqlite status=fail on broken v7 migration, got '$($failSqliteCheck.status)'"
+    Assert-Condition ($failSqliteCheck.code -eq "db_open_failed") "Expected sqlite code=db_open_failed on broken v7 migration, got '$($failSqliteCheck.code)'"
     $failVerAfter = Get-SqliteUserVersion -DbPath $failDb
     Assert-Condition ($failVerAfter -eq 7) "Broken v7->v9 migration did not roll back user_version (got $failVerAfter)!"
 
     Copy-Item -LiteralPath $failBackup -Destination $failDb -Force
     $restoredFailHash = (Get-FileHash -LiteralPath $failDb -Algorithm SHA256).Hash.ToLowerInvariant()
     Assert-Condition ($restoredFailHash -eq $origFailHash) "Backup recovery hash mismatch ($restoredFailHash != $origFailHash)"
-    Write-Host "[OK] Failed v7 -> v9 migration rolled back to v7 and recovered byte-for-byte from .bak"
+    Add-SummaryCheck -Name "sqlite_rollback_v7" -Status "pass" -Detail "fail/db_open_failed, stayed v7, .bak verified"
+    Write-Host "[OK] Failed v7 -> v9 migration returned db_open_failed, rolled back to v7, and recovered byte-for-byte from .bak"
 
     # Note: v9 compatibility warning check (older client refuses v9 with UnsupportedSchemaVersion).
     Write-Host "[NOTE] Do NOT open migrated v9 state.db with older clients (< SCHEMA_VERSION 9, including v8); GUI PatchPreview live diff remains a manual checklist step."
     return $validDb
 }
 
-Assert-Condition ($ArchivePath -ne "" -or $InstallerPath -ne "" -or $ExtractedDir -ne "") "Pass -ArchivePath, -InstallerPath, and/or -ExtractedDir"
+function Write-SanitizedSummary {
+    param(
+        [string]$TargetPath
+    )
+    if ($TargetPath -eq "") {
+        $TargetPath = Join-Path (Get-Location).Path "win11-smoke-summary.json"
+    }
+    $summaryObj = [pscustomobject]@{
+        mode                = $Mode
+        package_contract    = $PackageContract
+        status              = $script:RunStatus
+        headless_flag       = [bool]$Headless
+        headless_or_non_gui = [bool]$script:SawHeadlessOrNonInteractive
+        timestamp_utc       = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
+        error               = (Sanitize-SummaryText -Text $script:RunError)
+        artifacts           = @($script:SummaryArtifacts)
+        checks              = @($script:SummaryChecks)
+    }
+    $json = $summaryObj | ConvertTo-Json -Depth 6
+    $json = Sanitize-SummaryText -Text $json
+    Assert-NoSecrets -Text $json -Label "summary-json"
+    $parent = [System.IO.Path]::GetDirectoryName($TargetPath)
+    if ($parent -and -not (Test-Path -LiteralPath $parent)) {
+        New-Item -ItemType Directory -Force -Path $parent | Out-Null
+    }
+    [System.IO.File]::WriteAllText($TargetPath, $json + "`n", [System.Text.UTF8Encoding]::new($false))
+    Write-Host "[INFO] Sanitized summary saved: $([System.IO.Path]::GetFileName($TargetPath)) (status=$($script:RunStatus))"
+}
+
+if ($Mode -eq "Acceptance") {
+    Assert-Condition ($ArchivePath -ne "" -and $InstallerPath -ne "") "Acceptance mode requires BOTH -ArchivePath and -InstallerPath"
+    Assert-Condition ($ChecksumsPath -ne "") "Acceptance mode requires -ChecksumsPath"
+    Assert-Condition (Test-Path -LiteralPath $ChecksumsPath) "Checksums file not found: $ChecksumsPath"
+}
+else {
+    Assert-Condition ($ArchivePath -ne "" -or $InstallerPath -ne "" -or $ExtractedDir -ne "") "Pass -ArchivePath, -InstallerPath, and/or -ExtractedDir"
+}
 
 $TempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("HubNeuro Тест 2026 " + [System.Guid]::NewGuid().ToString("N").Substring(0, 8))
 $OrigLocalAppData = $env:LOCALAPPDATA
@@ -464,6 +698,7 @@ $OrigAppData = $env:APPDATA
 $OrigUserProfile = $env:USERPROFILE
 $InstalledUninstaller = ""
 $MigrationDbPath = ""
+$FinalExitCode = 1
 
 try {
     New-Item -ItemType Directory -Force -Path $TempRoot | Out-Null
@@ -472,25 +707,35 @@ try {
     # --- 1. Portable ZIP snapshot ---
     if ($ArchivePath -ne "") {
         $resolvedArchive = (Resolve-Path -LiteralPath $ArchivePath).Path
-        Test-Sha256IfProvided -FilePath $resolvedArchive -SumsPath $ChecksumsPath
+        $null = Test-ArtifactChecksumAndSize -FilePath $resolvedArchive -SumsPath $ChecksumsPath -Kind "portable-zip" -MinBytes (1MB) -MaxBytes (150MB)
 
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         $zip = [System.IO.Compression.ZipFile]::OpenRead($resolvedArchive)
         try {
-            $entryNames = @($zip.Entries | ForEach-Object { $_.FullName })
-            Assert-Condition ($entryNames.Count -gt 0) "Archive is empty"
-            $hasApp = $false
-            $hasCli = $false
-            foreach ($entry in $entryNames) {
-                $lower = $entry.ToLowerInvariant()
-                $isAllowed = $lower.EndsWith(".exe") -or $lower.EndsWith(".txt") -or $lower.EndsWith(".md") -or $lower -eq "license"
-                Assert-Condition $isAllowed "Unexpected file inside release archive: $entry"
-                $leaf = [System.IO.Path]::GetFileName($entry).ToLowerInvariant()
-                if ($leaf -eq "hubneuro-app.exe") { $hasApp = $true }
-                if ($leaf -eq "hub.exe") { $hasCli = $true }
+            $expectedRootSet = if ($PackageContract -eq "ReleaseWithNotices") {
+                @("hubneuro.exe", "license", "third_party_notices")
             }
-            Assert-Condition ($hasApp -and $hasCli) "Archive must contain both hubneuro-app.exe and hub.exe"
-            Write-Host "[OK] Portable ZIP content clean ($($entryNames.Count) entries)"
+            else {
+                @("hubneuro.exe")
+            }
+            $seenEntries = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+            Assert-Condition ($zip.Entries.Count -gt 0) "Archive is empty"
+            foreach ($entry in $zip.Entries) {
+                $name = $entry.FullName
+                Assert-Condition (-not $name.EndsWith("/") -and -not $name.EndsWith("\")) "Directory entry forbidden inside release archive: $name"
+                Assert-Condition (-not $name.Contains("/") -and -not $name.Contains("\")) "Nested path forbidden inside release archive: $name"
+                Assert-Condition ($seenEntries.Add($name)) "Duplicate entry in release archive: $name"
+                $lower = $name.ToLowerInvariant()
+                Assert-Condition ($expectedRootSet -contains $lower) "Unexpected file inside release archive for contract '$PackageContract': $name"
+                if ($lower -eq "hubneuro.exe") {
+                    Assert-Condition ($entry.Length -ge 1MB -and $entry.Length -le 100MB) "HubNeuro.exe size $($entry.Length) outside allowed range"
+                }
+            }
+            foreach ($req in $expectedRootSet) {
+                Assert-Condition ($seenEntries.Contains($req)) "Release archive missing required file for contract '$PackageContract': $req"
+            }
+            Add-SummaryCheck -Name "zip_contract" -Status "pass" -Detail "$PackageContract ($($zip.Entries.Count) exact root entries)"
+            Write-Host "[OK] Portable ZIP exact contract '$PackageContract' verified ($($zip.Entries.Count) root entries)"
         }
         finally {
             $zip.Dispose()
@@ -509,14 +754,16 @@ try {
             -TimeoutSeconds $LaunchTimeoutSeconds `
             -IsHeadless:$Headless
 
-        $PrimaryCliExe = Join-Path $portableDir "hub.exe"
+        $PrimaryCliExe = if (Test-Path -LiteralPath (Join-Path $portableDir "hub.exe")) { Join-Path $portableDir "hub.exe" } else { "" }
     }
     elseif ($ExtractedDir -ne "") {
         $resolvedDir = (Resolve-Path -LiteralPath $ExtractedDir).Path
         $portableDir = Join-Path $TempRoot "Программа с пробелами\Extracted"
         New-Item -ItemType Directory -Force -Path $portableDir | Out-Null
-        Copy-Item -LiteralPath (Join-Path $resolvedDir "hubneuro-app.exe") -Destination $portableDir -Force
-        Copy-Item -LiteralPath (Join-Path $resolvedDir "hub.exe") -Destination $portableDir -Force
+        Copy-Item -LiteralPath (Join-Path $resolvedDir "HubNeuro.exe") -Destination $portableDir -Force
+        if (Test-Path -LiteralPath (Join-Path $resolvedDir "hub.exe")) {
+            Copy-Item -LiteralPath (Join-Path $resolvedDir "hub.exe") -Destination $portableDir -Force
+        }
 
         Test-AppRuntimeAndLog `
             -Label "extracted" `
@@ -527,7 +774,7 @@ try {
             -TimeoutSeconds $LaunchTimeoutSeconds `
             -IsHeadless:$Headless
 
-        $PrimaryCliExe = Join-Path $portableDir "hub.exe"
+        $PrimaryCliExe = if (Test-Path -LiteralPath (Join-Path $portableDir "hub.exe")) { Join-Path $portableDir "hub.exe" } else { "" }
     }
 
     # --- 2. Synthetic SQLite v7 -> v9 migration, rollback, and CLI Undo/conflict ---
@@ -541,12 +788,12 @@ try {
     # --- 3. Inno Setup per-user installer snapshot ---
     if ($InstallerPath -ne "") {
         $resolvedInstaller = (Resolve-Path -LiteralPath $InstallerPath).Path
-        Test-Sha256IfProvided -FilePath $resolvedInstaller -SumsPath $ChecksumsPath
+        $null = Test-ArtifactChecksumAndSize -FilePath $resolvedInstaller -SumsPath $ChecksumsPath -Kind "inno-setup" -MinBytes (1MB) -MaxBytes (150MB)
         Test-SmartScreenAndDefender -FilePath $resolvedInstaller -Label "inno-setup/$([System.IO.Path]::GetFileName($resolvedInstaller))"
 
         $installDir = Join-Path $TempRoot "Программа с пробелами\Установлено"
         $setupLog = Join-Path $TempRoot "inno-setup.log"
-        $setupArgs = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER /DIR=`"$installDir`" /TASKS=`"`" /LOG=`"$setupLog`""
+        $setupArgs = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER /DIR=`"$installDir`" /TASKS=`"installcli`" /LOG=`"$setupLog`""
         $setupProc = Start-Process -FilePath $resolvedInstaller -ArgumentList $setupArgs -Wait -PassThru
         Assert-Condition ($setupProc.ExitCode -eq 0) "Inno Setup install exited with code $($setupProc.ExitCode) (see $setupLog)"
         Write-Host "[OK] Inno Setup per-user silent install succeeded into Cyrillic path"
@@ -592,28 +839,52 @@ try {
         # unins000.exe runs a detached helper copy briefly; wait up to 10s for binary removal.
         $waitDeadline = (Get-Date).AddSeconds(10)
         while ((Get-Date) -lt $waitDeadline) {
-            if (-not (Test-Path -LiteralPath (Join-Path $installDir "hubneuro-app.exe")) -and
+            if (-not (Test-Path -LiteralPath (Join-Path $installDir "HubNeuro.exe")) -and
                 -not (Test-Path -LiteralPath (Join-Path $installDir "hub.exe"))) {
                 break
             }
             Start-Sleep -Milliseconds 250
         }
-        Assert-Condition (-not (Test-Path -LiteralPath (Join-Path $installDir "hubneuro-app.exe"))) "hubneuro-app.exe still present after uninstall"
+        Assert-Condition (-not (Test-Path -LiteralPath (Join-Path $installDir "HubNeuro.exe"))) "HubNeuro.exe still present after uninstall"
         Assert-Condition (-not (Test-Path -LiteralPath (Join-Path $installDir "hub.exe"))) "hub.exe still present after uninstall"
         Assert-Condition (Test-Path -LiteralPath $preservedDb) "User SQLite database state.db was deleted by uninstall!"
         $postUninstallHash = (Get-FileHash -LiteralPath $preservedDb -Algorithm SHA256).Hash.ToLowerInvariant()
         Assert-Condition ($postUninstallHash -eq $preUninstallHash) "User SQLite database changed during uninstall!"
+        Add-SummaryCheck -Name "inno_uninstall_preserve_db" -Status "pass" -Detail "binaries removed, state.db unchanged"
         Write-Host "[OK] Inno Setup uninstall removed binaries and preserved state.db"
     }
 
-    Write-Host "WIN11_SMOKE_OK"
-    exit 0
+    if ($script:SawHeadlessOrNonInteractive) {
+        $script:RunStatus = "headless_only"
+        Write-Host "WIN11_SMOKE_HEADLESS_ONLY"
+        if ($Mode -eq "Acceptance") {
+            $script:RunError = "Acceptance mode requires an interactive Windows 11 desktop session (GUI window checks were skipped)"
+            $FinalExitCode = 2
+        }
+        else {
+            $FinalExitCode = 0
+        }
+    }
+    else {
+        $script:RunStatus = "ok"
+        Write-Host "WIN11_SMOKE_OK"
+        $FinalExitCode = 0
+    }
 }
 catch {
-    Write-Error $_
-    exit 1
+    $script:RunStatus = "failed"
+    $script:RunError = [string]$_
+    Write-Error (Sanitize-SummaryText -Text ([string]$_))
+    $FinalExitCode = 1
 }
 finally {
+    try {
+        Write-SanitizedSummary -TargetPath $SummaryPath
+    }
+    catch {
+        Write-Warning "Failed to write sanitized summary: $($_.Exception.Message)"
+        if ($FinalExitCode -eq 0) { $FinalExitCode = 1 }
+    }
     if ($InstalledUninstaller -ne "" -and (Test-Path -LiteralPath $InstalledUninstaller)) {
         try {
             Start-Process -FilePath $InstalledUninstaller -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART" -Wait -ErrorAction SilentlyContinue | Out-Null
@@ -629,3 +900,4 @@ finally {
         Remove-Item -LiteralPath $TempRoot -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
+exit $FinalExitCode

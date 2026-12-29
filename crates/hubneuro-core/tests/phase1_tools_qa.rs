@@ -96,7 +96,7 @@ fn tool_definitions_are_deterministic_and_alphabetical() {
     let first = tool_definitions();
     let second = tool_definitions();
     assert_eq!(first, second);
-    assert_eq!(first.len(), 10);
+    assert_eq!(first.len(), 11);
 
     let names = first
         .iter()
@@ -113,6 +113,7 @@ fn tool_definitions_are_deterministic_and_alphabetical() {
             "read_file",
             "run_command",
             "search_text",
+            "system_snapshot",
             "web_fetch",
             "write_file"
         ]

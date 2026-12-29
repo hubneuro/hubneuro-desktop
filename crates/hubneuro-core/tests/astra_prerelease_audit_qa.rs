@@ -12,7 +12,7 @@ use hubneuro_core::{
     AgentContext, AgentEvent, AppConfig, Cancellation, ChatEvent, CheckpointError,
     CheckpointManager, FallbackFileStore, GatewayClient, GatewayError, GatewayProxy,
     GatewayProxyConfig, KeyringWithFallback, LiveQuotaSnapshot, PerFolderWriteLock, Profile,
-    SecretError, SecretStore, SecretString, SessionGrants, Storage, TokenBudget,
+    SecretError, SecretStore, SecretString, SessionGrants, Storage, TokenBudget, Tokens,
     ToolContext, ToolKind, TurnOptions, UsageLedger, UserMode, WorkspaceJail, analyze_csv,
     evaluate_quota_governor, evaluate_tool_policy, fetch_live_quota, next_chat_event,
     parse_server_quota_json, redact_secrets, run_agent_turn_with_options,
@@ -20,6 +20,151 @@ use hubneuro_core::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
+
+async fn authorized_stream_chat(
+    client: &GatewayClient,
+    request: &hubneuro_core::ChatRequest,
+) -> Result<
+    std::pin::Pin<
+        Box<
+            dyn futures_util::Stream<Item = Result<ChatEvent, GatewayError>> + Send,
+        >,
+    >,
+    GatewayError,
+> {
+    use hubneuro_core::context::cost::{Bucket, Count, ProtectedReason, SourceOwnerKey};
+    use hubneuro_core::gateway::{ChatAttemptEvent, next_chat_attempt_event};
+    use hubneuro_core::ledger::{Owner, TurnBudgets};
+    use hubneuro_core::protocol::Api;
+    use hubneuro_core::protocol::request::{
+        MessageSpanSource, PrepareChatParams, authorize, build_live_stamp,
+        prepare_chat_with_sources, route_for_base_url, schemas_digest, serialize_chat_request,
+    };
+    use hubneuro_core::runtime::accounting::TurnAccounting;
+    use hubneuro_core::security::digest_bytes;
+
+    let route = route_for_base_url(client.base_url(), &request.model, Api::ChatCompletions)
+        .map_err(|e| GatewayError::Network(e.to_string()))?;
+    let sources: Vec<MessageSpanSource> = request
+        .messages
+        .iter()
+        .enumerate()
+        .map(|(idx, msg)| {
+            MessageSpanSource::plain(
+                msg.clone(),
+                SourceOwnerKey {
+                    kind: 9,
+                    scope: "test".to_owned(),
+                    id: format!("m{idx}"),
+                    revision: "1".to_owned(),
+                    occurrence: idx as u32,
+                },
+                Bucket::Request,
+                Some(ProtectedReason::RequestPayload),
+            )
+        })
+        .collect();
+    let prepared = prepare_chat_with_sources(PrepareChatParams {
+        route: route.clone(),
+        model: &request.model,
+        messages: &sources,
+        temperature: request.temperature,
+        max_tokens: request.max_tokens,
+        tools: request.tools.as_deref(),
+        draft_epoch: 1,
+        consent: digest_bytes(&[]),
+        folder_generation: 1,
+        input_count: Count::Estimate(Tokens(64)),
+        output_cap: request.max_tokens.map(|v| Tokens(u64::from(v))),
+        tariff: None,
+        quote_valid_until: Some(std::time::Instant::now() + Duration::from_secs(60)),
+    })
+    .map_err(|e| GatewayError::Network(e.to_string()))?;
+    let live_body = serialize_chat_request(request).map_err(|e| GatewayError::Network(e.to_string()))?;
+    let live_schemas =
+        schemas_digest(request.tools.as_deref()).map_err(|e| GatewayError::Network(e.to_string()))?;
+    let live = build_live_stamp(
+        1,
+        &route,
+        digest_bytes(&[]),
+        live_schemas,
+        &live_body,
+        None,
+        1,
+        std::time::Instant::now(),
+    );
+    let authorized = authorize(prepared, &live).map_err(|e| GatewayError::Network(e.to_string()))?;
+    let mut accounting = TurnAccounting::new(1, std::sync::Arc::new(TurnBudgets::default()));
+    let charge = accounting
+        .next_charge_id(0)
+        .map_err(|e| GatewayError::Network(e.to_string()))?;
+    let reserved = accounting
+        .reserve(charge, Owner::Root, Tokens(512), None, None)
+        .map_err(|e| GatewayError::Network(e.to_string()))?;
+    let mut flight = accounting
+        .begin_io(reserved)
+        .map_err(|e| GatewayError::Network(e.to_string()))?;
+    let mut attempt = client.send_chat(authorized, &mut flight);
+    match next_chat_attempt_event(&mut attempt).await {
+        Some(ChatAttemptEvent::Failure(failure)) => Err(failure.error),
+        Some(ChatAttemptEvent::Head(_)) => Ok(Box::pin(futures_util::stream::unfold(
+            (attempt, flight, accounting),
+            |(mut attempt, flight, accounting)| async move {
+                let _ = (&flight, &accounting);
+                loop {
+                    match next_chat_attempt_event(&mut attempt).await {
+                        Some(ChatAttemptEvent::Head(_)) => {}
+                        Some(ChatAttemptEvent::Event(ev)) => {
+                            if matches!(
+                                ev,
+                                ChatEvent::RawUsage(_)
+                                    | ChatEvent::Terminal(_)
+                                    | ChatEvent::Progress
+                            ) {
+                                continue;
+                            }
+                            return Some((Ok(ev), (attempt, flight, accounting)));
+                        }
+                        Some(ChatAttemptEvent::Failure(failure)) => {
+                            return Some((Err(failure.error), (attempt, flight, accounting)));
+                        }
+                        None => return None,
+                    }
+                }
+            },
+        ))),
+        Some(ChatAttemptEvent::Event(first)) => Ok(Box::pin(futures_util::stream::unfold(
+            (attempt, Some(first), flight, accounting),
+            |(mut attempt, pending, flight, accounting)| async move {
+                let _ = (&flight, &accounting);
+                if let Some(ev) = pending {
+                    return Some((Ok(ev), (attempt, None, flight, accounting)));
+                }
+                loop {
+                    match next_chat_attempt_event(&mut attempt).await {
+                        Some(ChatAttemptEvent::Head(_)) => {}
+                        Some(ChatAttemptEvent::Event(ev)) => {
+                            if matches!(
+                                ev,
+                                ChatEvent::RawUsage(_)
+                                    | ChatEvent::Terminal(_)
+                                    | ChatEvent::Progress
+                            ) {
+                                continue;
+                            }
+                            return Some((Ok(ev), (attempt, None, flight, accounting)));
+                        }
+                        Some(ChatAttemptEvent::Failure(failure)) => {
+                            return Some((Err(failure.error), (attempt, None, flight, accounting)));
+                        }
+                        None => return None,
+                    }
+                }
+            },
+        ))),
+        None => Err(GatewayError::Network("empty attempt stream".to_owned())),
+    }
+}
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -470,7 +615,7 @@ async fn p1_sse_eof_errors_finish_reason_response_model_and_error_codes() {
         .expect("client");
     let req = hubneuro_core::ChatRequest::new("deepseek", vec![hubneuro_core::ChatMessage::user("hi")]);
 
-    let mut s1 = client.stream_chat(&req).await.expect("s1");
+    let mut s1 = authorized_stream_chat(&client, &req).await.expect("s1");
     let mut saw_eof_err = false;
     while let Some(ev) = next_chat_event(&mut s1).await {
         if matches!(ev, Err(GatewayError::Network(_))) {
@@ -480,7 +625,7 @@ async fn p1_sse_eof_errors_finish_reason_response_model_and_error_codes() {
     }
     assert!(saw_eof_err, "truncated text SSE must return Network error");
 
-    let mut s2 = client.stream_chat(&req).await.expect("s2");
+    let mut s2 = authorized_stream_chat(&client, &req).await.expect("s2");
     let mut saw_model = None;
     let mut saw_length = false;
     while let Some(ev) = next_chat_event(&mut s2).await {
@@ -493,10 +638,10 @@ async fn p1_sse_eof_errors_finish_reason_response_model_and_error_codes() {
     assert_eq!(saw_model.as_deref(), Some("glm-fallback"));
     assert!(saw_length);
 
-    let err402 = client.stream_chat(&req).await.err().expect("402");
+    let err402 = authorized_stream_chat(&client, &req).await.err().expect("402");
     assert!(matches!(err402, GatewayError::PaymentRequired(_)));
 
-    let err403 = client.stream_chat(&req).await.err().expect("403");
+    let err403 = authorized_stream_chat(&client, &req).await.err().expect("403");
     match err403 {
         GatewayError::Forbidden {
             code,
@@ -536,7 +681,7 @@ async fn p1_proxy_rewrites_max_tokens_to_ledger_remaining() {
         }
     });
 
-    let ledger = UsageLedger::new(120);
+    let ledger = UsageLedger::new(Tokens(120));
     let cancel = Cancellation::new();
     let cfg = GatewayProxyConfig {
         upstream_base_url: format!("http://127.0.0.1:{}/v1", upstream_addr.port()),
@@ -690,16 +835,27 @@ async fn p1_cancel_during_approval_and_web_mode_without_workspace() {
         tx2,
     )
     .await;
-    assert!(res2.is_ok(), "web turn failed: {res2:?}");
-    let mut denied_read = false;
+    // Phase 13C C4: invalid Web batch containing disallowed `read_file` must
+    // fail closed before executing any tool call in the batch.
+    assert!(
+        matches!(res2, Err(GatewayError::Network(ref msg)) if msg.contains("read_file")),
+        "expected fail-closed Web batch error for read_file, got: {res2:?}"
+    );
+    let mut saw_error = false;
+    let mut saw_tool_completed = false;
     while let Ok(ev) = rx2.try_recv() {
-        if let AgentEvent::ToolDenied { tool_name, .. } = ev
-            && tool_name == "read_file"
-        {
-            denied_read = true;
+        match ev {
+            AgentEvent::Error(GatewayError::Network(ref msg)) if msg.contains("read_file") => {
+                saw_error = true;
+            }
+            AgentEvent::ToolCompleted { .. } => {
+                saw_tool_completed = true;
+            }
+            _ => {}
         }
     }
-    assert!(denied_read, "read_file must be denied without workspace");
+    assert!(saw_error, "must emit AgentEvent::Error for rejected Web batch");
+    assert!(!saw_tool_completed, "disallowed Web batch must execute zero tools");
     let _ = server.await;
 }
 
@@ -749,12 +905,29 @@ fn round2_changeset_chain_conflict_and_fallback_store_consent() {
 
 #[test]
 fn round2_byok_origin_change_keeps_old_key_on_failure() {
+    #[derive(Default)]
+    struct MockOsStore(std::sync::Mutex<std::collections::HashMap<String, SecretString>>);
+    impl SecretStore for MockOsStore {
+        fn get(&self, account: &str) -> Result<Option<SecretString>, SecretError> {
+            Ok(self.0.lock().unwrap().get(account).cloned())
+        }
+        fn set(&self, account: &str, secret: &SecretString) -> Result<(), SecretError> {
+            self.0.lock().unwrap().insert(account.to_owned(), secret.clone());
+            Ok(())
+        }
+        fn delete(&self, account: &str) -> Result<(), SecretError> {
+            self.0.lock().unwrap().remove(account);
+            Ok(())
+        }
+    }
+
     let dir = TempDir::new("byok-origin");
     let profiles_path = dir.0.join("media_profiles.json");
     let fb_path = dir.0.join("secrets.json");
-    let store = FallbackFileStore::new(fb_path);
+    let fb_store = FallbackFileStore::new(fb_path.clone());
+    let store = MockOsStore::default();
 
-    let first = MediaProfileStore::upsert_profile_with_consent(
+    let first = MediaProfileStore::upsert_profile(
         &profiles_path,
         &store,
         "my-media",
@@ -764,7 +937,6 @@ fn round2_byok_origin_change_keeps_old_key_on_failure() {
         vec![MediaKind::Image],
         Some(&SecretString::new("old-secret")),
         false,
-        true,
     )
     .expect("first profile");
     assert_eq!(
@@ -772,10 +944,10 @@ fn round2_byok_origin_change_keeps_old_key_on_failure() {
         Some("old-secret".to_owned())
     );
 
-    // Changing origin without consent must fail and leave the previous key intact.
-    let err = MediaProfileStore::upsert_profile(
+    // Changing origin with plaintext fallback store (even with consent=true) must fail and leave the previous key intact.
+    let err = MediaProfileStore::upsert_profile_with_consent(
         &profiles_path,
-        &store,
+        &fb_store,
         "my-media",
         "Media 2",
         "https://b.example.invalid/v1",
@@ -783,9 +955,11 @@ fn round2_byok_origin_change_keeps_old_key_on_failure() {
         vec![MediaKind::Image],
         Some(&SecretString::new("new-secret")),
         false,
+        true,
     )
-    .expect_err("must reject unconsented fallback");
-    assert!(err.to_string().contains("соглас") || err.to_string().to_lowercase().contains("consent"));
+    .expect_err("BYOK must reject plaintext fallback");
+    assert!(err.to_string().contains("хранилище ОС") || err.to_string().contains("соглас"));
+    assert!(!fb_path.exists());
     assert_eq!(
         store.get(&first.keychain_account).expect("get old").map(|s| s.expose_secret().to_owned()),
         Some("old-secret".to_owned())
@@ -831,17 +1005,22 @@ async fn round2_empty_sse_errors_and_length_clears_tool_calls() {
         .expect("client");
     let req = hubneuro_core::ChatRequest::new("deepseek", vec![hubneuro_core::ChatMessage::user("hi")]);
 
-    let mut s1 = client.stream_chat(&req).await.expect("s1");
     let mut saw_err = false;
-    while let Some(ev) = next_chat_event(&mut s1).await {
-        if matches!(ev, Err(GatewayError::Network(_))) {
-            saw_err = true;
-            break;
+    match authorized_stream_chat(&client, &req).await {
+        Err(GatewayError::Network(_)) => saw_err = true,
+        Ok(mut s1) => {
+            while let Some(ev) = next_chat_event(&mut s1).await {
+                if matches!(ev, Err(GatewayError::Network(_))) {
+                    saw_err = true;
+                    break;
+                }
+            }
         }
+        Err(other) => panic!("expected Network error for empty SSE, got {other:?}"),
     }
     assert!(saw_err, "empty SSE without terminator must fail");
 
-    let mut s2 = client.stream_chat(&req).await.expect("s2");
+    let mut s2 = authorized_stream_chat(&client, &req).await.expect("s2");
     let mut saw_tool_call = false;
     let mut saw_length = false;
     while let Some(ev) = next_chat_event(&mut s2).await {

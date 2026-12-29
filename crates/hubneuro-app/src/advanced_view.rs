@@ -13,9 +13,9 @@ use gpui_component::{
 };
 use gpui_kit_assets::IconName;
 use hubneuro_core::{
-    CheckStatus, ConsentStatus, DoctorReport, ExternalCapabilities, GatewayMode,
-    MANIFEST_SCHEMA_VERSION, MediaEndpointProfile, MediaKind, ProfileMode, RuntimeManifest,
-    RuntimeProtocol, SetupPlan, is_valid_runtime_id, validate_media_profile_url,
+    CheckStatus, ConsentStatus, ContextInventorySummary, DoctorReport, ExternalCapabilities,
+    GatewayMode, MANIFEST_SCHEMA_VERSION, MediaEndpointProfile, MediaKind, ProfileMode,
+    RuntimeManifest, RuntimeProtocol, SetupPlan, is_valid_runtime_id, validate_media_profile_url,
 };
 
 use crate::memory_view::{UiAction, UiValueAction};
@@ -102,11 +102,16 @@ pub struct AdvancedState {
     pub form_gateway: GatewayMode,
     pub doctor_report: Option<DoctorReport>,
     pub doctor_running: bool,
+    pub probe_target_origin: Option<String>,
+    pub probe_target_url: Option<String>,
+    pub network_probe_running: bool,
+    pub network_probe_checks: Vec<hubneuro_core::DoctorCheck>,
     pub setup_plan_preview: Option<SetupPlan>,
     pub setup_plan_busy: bool,
     pub media_profiles: Vec<MediaEndpointProfile>,
     pub media_profiles_path: Option<PathBuf>,
     pub byok_modalities: Vec<MediaKind>,
+    pub context_summary: Option<ContextInventorySummary>,
     pub status: Option<(String, bool)>,
 }
 
@@ -213,6 +218,58 @@ pub const fn format_gateway_ru(gateway: GatewayMode) -> &'static str {
     match gateway {
         GatewayMode::LocalProxy => "Локальный прокси",
         GatewayMode::Disabled => "Без прокси",
+    }
+}
+
+/// Extracts strictly `scheme://host[:port]` without path, query, fragment,
+/// or embedded credentials for safe UI display before a network probe.
+pub fn display_probe_origin(base_url: &str) -> Option<String> {
+    let trimmed = base_url.trim();
+    let (scheme, rest) = trimmed.split_once("://")?;
+    let scheme_lower = scheme.to_ascii_lowercase();
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let host = if let Some(after_open) = authority.strip_prefix('[') {
+        let (v6, tail) = after_open.split_once(']')?;
+        if !tail.is_empty() && !tail.starts_with(':') {
+            return None;
+        }
+        format!("[{v6}]")
+    } else {
+        authority.split(':').next()?.to_owned()
+    };
+    let host_lower = host.to_ascii_lowercase();
+    let is_loopback = matches!(host_lower.as_str(), "localhost" | "127.0.0.1" | "[::1]");
+    if scheme_lower != "https" && !(scheme_lower == "http" && is_loopback) {
+        return None;
+    }
+    Some(format!("{scheme_lower}://{authority}"))
+}
+
+/// Clear Russian next-step guidance for diagnostic codes (`Phase 13E`).
+pub fn doctor_next_step_hint_ru(code: &str) -> Option<&'static str> {
+    match code {
+        "acl_unavailable" => Some(
+            "Автоматическая проверка прав папки недоступна в безопасном режиме. При ошибке записи проверьте права вручную или выберите другую папку.",
+        ),
+        "html_instead_of_json" => Some(
+            "Вместо API вернулась веб-страница (часто прокси, авторизация в Wi-Fi или неверный адрес). Проверьте адрес шлюза, VPN и настройки прокси.",
+        ),
+        "tls_untrusted" => Some(
+            "Сертификат сервера не прошёл проверку. Проверьте дату/время системы, корпоративный прокси или корневые сертификаты.",
+        ),
+        "proxy_auth_required" => Some(
+            "Прокси требует авторизацию (HTTP 407). Проверьте системные настройки прокси или отключите его для адреса шлюза.",
+        ),
+        "api_reachable_auth_required" => Some(
+            "Шлюз доступен и отвечает на запросы, но требуется рабочий API-ключ. Проверьте ключ в Настройках.",
+        ),
+        "invalid_json" => Some(
+            "Сервер ответил некорректным JSON. Убедитесь, что указан OpenAI-совместимый адрес шлюза без лишнего префикса или страницы входа.",
+        ),
+        _ => None,
     }
 }
 
@@ -385,6 +442,8 @@ pub struct AdvancedCallbacks {
     pub on_select_gateway: UiValueAction<GatewayMode>,
     pub on_save_manifest: UiAction,
     pub on_run_doctor: UiAction,
+    pub on_probe_network: UiValueAction<String>,
+    pub on_cancel_network_probe: UiAction,
     pub on_copy_doctor_json: UiAction,
     pub on_apply_setup_plan: UiAction,
     pub on_toggle_modality: UiValueAction<MediaKind>,
@@ -466,6 +525,8 @@ pub fn render_advanced_view(
         on_select_gateway,
         on_save_manifest,
         on_run_doctor,
+        on_probe_network,
+        on_cancel_network_probe,
         on_copy_doctor_json,
         on_apply_setup_plan,
         on_toggle_modality,
@@ -640,6 +701,8 @@ pub fn render_advanced_view(
             DiagnosticsTabCallbacks {
                 on_select_builtin,
                 on_run_doctor,
+                on_probe_network,
+                on_cancel_network_probe,
                 on_copy_doctor_json,
                 on_apply_setup_plan,
             },
@@ -687,6 +750,8 @@ struct RuntimesTabCallbacks {
 struct DiagnosticsTabCallbacks {
     on_select_builtin: UiAction,
     on_run_doctor: UiAction,
+    on_probe_network: UiValueAction<String>,
+    on_cancel_network_probe: UiAction,
     on_copy_doctor_json: UiAction,
     on_apply_setup_plan: UiAction,
 }
@@ -1358,9 +1423,15 @@ fn render_runtimes_tab(
 
 fn render_diagnostics_tab(state: &AdvancedState, cb: DiagnosticsTabCallbacks) -> gpui::AnyElement {
     let on_run_doctor = cb.on_run_doctor;
+    let on_probe_network = cb.on_probe_network;
+    let on_cancel_network_probe = cb.on_cancel_network_probe;
     let on_copy_json = cb.on_copy_doctor_json;
     let on_apply_plan = cb.on_apply_setup_plan;
     let on_switch_native = cb.on_select_builtin;
+    let shown_origin = state.probe_target_origin.clone();
+    let probe_ready = !state.network_probe_running
+        && shown_origin.is_some()
+        && state.probe_target_url.is_some();
 
     let mut section = v_flex().w_full().gap(px(14.));
 
@@ -1388,6 +1459,33 @@ fn render_diagnostics_tab(state: &AdvancedState, cb: DiagnosticsTabCallbacks) ->
                         .on_click(move |_, window, cx| on_run_doctor(window, cx)),
                 )
                 .child(
+                    Button::new("adv-probe-network-btn")
+                        .outline()
+                        .icon(IconName::Globe)
+                        .label(if state.network_probe_running {
+                            "Проверяю сеть…"
+                        } else {
+                            "Проверить соединение"
+                        })
+                        .disabled(!probe_ready)
+                        .on_click({
+                            let shown_origin = shown_origin.clone();
+                            move |_, window, cx| {
+                                if let Some(origin) = shown_origin.clone() {
+                                    on_probe_network(origin, window, cx);
+                                }
+                            }
+                        }),
+                )
+                .when(state.network_probe_running, |row| {
+                    row.child(
+                        Button::new("adv-cancel-network-probe-btn")
+                            .outline()
+                            .label("Отменить")
+                            .on_click(move |_, window, cx| on_cancel_network_probe(window, cx)),
+                    )
+                })
+                .child(
                     Button::new("adv-copy-doctor-json-btn")
                         .outline()
                         .icon(IconName::Copy)
@@ -1400,10 +1498,167 @@ fn render_diagnostics_tab(state: &AdvancedState, cb: DiagnosticsTabCallbacks) ->
             div()
                 .text_xs()
                 .text_color(theme::text_dim())
-                .child("Непроверенные внешние файлы никогда не запускаются."),
+                .child(match state.probe_target_origin.as_deref() {
+                    Some(origin) => SharedString::from(format!(
+                        "Цель (только по клику, без ключа): {origin}"
+                    )),
+                    None => SharedString::from("Непроверенные внешние файлы никогда не запускаются."),
+                }),
         );
 
     section = section.child(toolbar);
+
+    if !state.network_probe_checks.is_empty() {
+        let mut probe_col = v_flex().w_full().gap(px(8.));
+        probe_col = probe_col.child(
+            div()
+                .text_xs()
+                .font_semibold()
+                .text_color(theme::text_primary())
+                .child("Проверка соединения (GET /models, без ключа и POST)"),
+        );
+        for check in &state.network_probe_checks {
+            let (bg, fg, border) = match check.status {
+                CheckStatus::Pass => (theme::success_soft(), theme::success(), theme::success()),
+                CheckStatus::Warn => (theme::warning_soft(), theme::warning(), theme::warning()),
+                CheckStatus::Fail => (theme::danger_soft(), theme::danger(), theme::danger()),
+                CheckStatus::Skipped => (
+                    theme::bg_elevated(),
+                    theme::text_muted(),
+                    theme::border_subtle(),
+                ),
+            };
+            probe_col = probe_col.child(
+                v_flex()
+                    .w_full()
+                    .p(px(12.))
+                    .gap(px(5.))
+                    .rounded(px(10.))
+                    .bg(theme::bg_surface())
+                    .border_1()
+                    .border_color(theme::border_subtle())
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                h_flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(adv_badge(
+                                        format_check_status_ru(check.status),
+                                        bg,
+                                        fg,
+                                        border,
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_semibold()
+                                            .text_color(theme::text_primary())
+                                            .child(SharedString::from(check.id.clone())),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_dim())
+                                    .child(SharedString::from(check.code.clone())),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::text_muted())
+                            .child(SharedString::from(check.message_ru.clone())),
+                    )
+                    .when_some(doctor_next_step_hint_ru(&check.code), |col, hint| {
+                        col.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::warning())
+                                .child(SharedString::from(format!("Что сделать: {hint}"))),
+                        )
+                    }),
+            );
+        }
+        section = section.child(probe_col);
+    }
+
+    if let Some(summary) = state.context_summary.as_ref() {
+        let (p_bg, p_fg, p_border) = match summary.pressure {
+            hubneuro_core::Pressure::Normal => (
+                theme::success_soft(),
+                theme::success(),
+                theme::success(),
+            ),
+            hubneuro_core::Pressure::Conserve => (
+                theme::warning_soft(),
+                theme::warning(),
+                theme::warning(),
+            ),
+            hubneuro_core::Pressure::Seal => (
+                theme::danger_soft(),
+                theme::danger(),
+                theme::danger(),
+            ),
+        };
+        section = section.child(
+            v_flex()
+                .w_full()
+                .p(px(14.))
+                .gap(px(8.))
+                .rounded(px(12.))
+                .bg(theme::bg_surface())
+                .border_1()
+                .border_color(theme::border_subtle())
+                .child(
+                    h_flex()
+                        .w_full()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_semibold()
+                                .text_color(theme::text_primary())
+                                .child("Инвентарь контекста (сегмент)"),
+                        )
+                        .child(adv_badge(
+                            summary.pressure.label_ru().to_owned(),
+                            p_bg,
+                            p_fg,
+                            p_border,
+                        )),
+                )
+                .child(
+                    h_flex()
+                        .w_full()
+                        .flex_wrap()
+                        .gap(px(14.))
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .child(SharedString::from(format!("Сегмент: #{}", summary.segment)))
+                        .child(SharedString::from(format!("Одобрено: {}", summary.approved_count)))
+                        .child(SharedString::from(format!("Карантин: {}", summary.quarantined_count)))
+                        .child(SharedString::from(format!("Отклонено: {}", summary.rejected_count)))
+                        .child(SharedString::from(format!(
+                            "Внешний объём: {} Б",
+                            summary.total_external_bytes
+                        )))
+                        .child(SharedString::from(format!(
+                            "Префикс: {}",
+                            summary.prefix_short_hex
+                        ))),
+                ),
+        );
+    }
 
     if let Some(report) = state.doctor_report.as_ref() {
         let mut checks_col = v_flex().w_full().gap(px(8.));
@@ -1466,6 +1721,14 @@ fn render_diagnostics_tab(state: &AdvancedState, cb: DiagnosticsTabCallbacks) ->
                             .text_color(theme::text_muted())
                             .child(SharedString::from(check.message_ru.clone())),
                     )
+                    .when_some(doctor_next_step_hint_ru(&check.code), |col, hint| {
+                        col.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::warning())
+                                .child(SharedString::from(format!("Что сделать: {hint}"))),
+                        )
+                    })
                     .when_some(check.remediation.as_ref(), |col, action| {
                         col.child(
                             div()
@@ -1640,7 +1903,7 @@ fn render_media_byok_tab(
                     .min_w_0()
                     .text_xs()
                     .text_color(theme::text_primary())
-                    .child("Внешние медиа-серверы принимают ваши запросы напрямую и тарифицируются по вашему ключу. Ключ хранится в защищённом хранилище ОС и привязан к адресу сервера."),
+                    .child("Профиль сохранён. Выберите его как получателя в разделах «Фото» и «Озвучка» Студии. Внешние медиа-серверы принимают запросы напрямую и тарифицируются по вашему ключу. Ключ хранится в защищённом хранилище ОС и привязан к адресу сервера."),
             ),
     );
 
@@ -2121,5 +2384,37 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn display_probe_origin_strips_path_query_and_rejects_creds_or_remote_http() {
+        assert_eq!(
+            display_probe_origin("https://api.example.com/v1?x=1#frag").as_deref(),
+            Some("https://api.example.com")
+        );
+        assert_eq!(
+            display_probe_origin("http://127.0.0.1:8080/v1").as_deref(),
+            Some("http://127.0.0.1:8080")
+        );
+        assert_eq!(
+            display_probe_origin("http://[::1]:8080/v1").as_deref(),
+            Some("http://[::1]:8080")
+        );
+        assert_eq!(display_probe_origin("https://u:p@api.example.com/v1"), None);
+        assert_eq!(display_probe_origin("http://api.example.com/v1"), None);
+
+        for code in [
+            "acl_unavailable",
+            "html_instead_of_json",
+            "tls_untrusted",
+            "proxy_auth_required",
+            "api_reachable_auth_required",
+            "invalid_json",
+        ] {
+            assert!(
+                doctor_next_step_hint_ru(code).is_some(),
+                "missing Russian hint for {code}"
+            );
+        }
     }
 }

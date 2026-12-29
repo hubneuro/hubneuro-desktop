@@ -1,99 +1,86 @@
-//! Startup diagnostics and safe file logging.
+//! Typed-only JSONL diagnostics for the app.
 //!
-//! Writes a compact, secret-redacted startup record and attaches a file-backed
-//! `tracing` subscriber. Any filesystem failure degrades to "no log file" and
-//! never prevents the window from opening.
+//! `app.log` contains schema-v1 [`DiagRecord`] lines only. It never installs a
+//! `tracing` subscriber, so library/framework free-text logs cannot leak into
+//! the file. The logger keeps a bounded in-memory ring for support export and a
+//! non-blocking writer thread with bounded, symlink-safe rotation.
 
-use std::fs::{File, OpenOptions};
+use std::collections::VecDeque;
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
-use hubneuro_core::{DoctorReport, redact_secrets};
+use hubneuro_core::diagnostics::{
+    ArchKind, DiagEvent, DiagRecord, DiagSequencer, DiagSink, GraphicsBackend, KeyringFields,
+    OsKind, PanicComponent, PanicFields, PanicPhase, RunNonce, StartupFields,
+    DIAG_SCHEMA_VERSION, MAX_DIAG_LINE_BYTES,
+};
+use hubneuro_core::storage::SCHEMA_VERSION;
 
-pub const DIAGNOSTICS_LOG_TAIL_LINES: usize = 20;
-const DIAGNOSTICS_LOG_MAX_READ_BYTES: u64 = 64 * 1024;
+pub const DIAG_RING_CAPACITY: usize = 256;
+pub const DIAG_CHANNEL_CAPACITY: usize = 512;
+pub const DIAG_MAX_FILE_BYTES: u64 = 1024 * 1024;
+pub const DIAG_MAX_ARCHIVES: usize = 3;
+pub const DIAG_MAX_TOTAL_BYTES: u64 = 4 * 1024 * 1024;
+pub const DIAG_MAX_AGE_DAYS: u64 = 14;
+const DIAG_READ_TAIL_BYTES: u64 = 128 * 1024;
+const DIAG_ROTATE_BACKOFF: Duration = Duration::from_secs(5);
+const PANIC_MARKER_NAME: &str = "panic.marker";
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]
-const LOG_DIR_WINDOWS: &str = "HubNeuro";
+const LOG_DIR_NATIVE: &str = "HubNeuro";
 #[cfg(all(unix, not(target_os = "macos")))]
-const LOG_DIR_UNIX: &str = "hubneuro";
+const LOG_DIR_NATIVE: &str = "hubneuro";
 const LOG_FILE_NAME: &str = "app.log";
 
-/// Resolves the platform-specific path of the application log file.
-///
-/// - Windows: `%LOCALAPPDATA%\HubNeuro\logs\app.log`
-/// - macOS: `~/Library/Logs/HubNeuro/app.log`
-/// - Linux/Unix: `$XDG_STATE_HOME/hubneuro/logs/app.log`, otherwise
-///   `$HOME/.local/state/hubneuro/logs/app.log`
+/// Resolves the platform-specific application log path.
 pub fn log_file_path() -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     {
-        env_dir("LOCALAPPDATA").map(|base| {
-            base.join(LOG_DIR_WINDOWS)
-                .join("logs")
-                .join(LOG_FILE_NAME)
-        })
+        env_dir("LOCALAPPDATA").map(|base| base.join(LOG_DIR_NATIVE).join("logs").join(LOG_FILE_NAME))
     }
-
     #[cfg(target_os = "macos")]
     {
         env_dir("HOME").map(|home| {
             home.join("Library")
                 .join("Logs")
-                .join(LOG_DIR_WINDOWS)
+                .join(LOG_DIR_NATIVE)
                 .join(LOG_FILE_NAME)
         })
     }
-
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         if let Some(state) = env_dir("XDG_STATE_HOME") {
-            return Some(
-                state
-                    .join(LOG_DIR_UNIX)
-                    .join("logs")
-                    .join(LOG_FILE_NAME),
-            );
+            return Some(state.join(LOG_DIR_NATIVE).join("logs").join(LOG_FILE_NAME));
         }
         env_dir("HOME").map(|home| {
             home.join(".local")
                 .join("state")
-                .join(LOG_DIR_UNIX)
+                .join(LOG_DIR_NATIVE)
                 .join("logs")
                 .join(LOG_FILE_NAME)
         })
     }
-
     #[cfg(not(any(unix, windows)))]
     {
         None
     }
 }
 
-/// Formats a compact single-line startup record without secrets or request data.
-///
-/// The line always passes through `redact_secrets`, so an accidentally embedded
-/// `hub_sk_...` key or `Bearer <token>` never reaches the log.
-pub fn format_startup_line(version: &str, os: &str, arch: &str, backend: &str) -> String {
-    let line = format!(
-        "startup version={version} os={os} arch={arch} backend={backend}"
-    );
-    redact_secrets(&line)
-}
-
-/// Detects the graphics backend the window will be rendered on.
+/// Detects the graphics backend label for [`GraphicsBackend::from_label`].
 pub fn detect_graphics_backend() -> &'static str {
     #[cfg(target_os = "windows")]
     {
         "dx11"
     }
-
     #[cfg(target_os = "macos")]
     {
         "metal"
     }
-
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         if env_present("WAYLAND_DISPLAY") {
@@ -104,48 +91,13 @@ pub fn detect_graphics_backend() -> &'static str {
             "headless"
         }
     }
-
     #[cfg(not(any(unix, windows)))]
     {
         "unknown"
     }
 }
 
-/// Initializes startup diagnostics: creates the log file, writes the startup
-/// line and installs a non-ANSI file-backed `tracing` subscriber.
-///
-/// Returns the log path, or `None` when the filesystem is unavailable. Repeated
-/// calls never panic; `tracing`'s `try_init` silently keeps the first subscriber.
-pub fn init_diagnostics(version: &str) -> Option<PathBuf> {
-    let path = log_file_path()?;
-    let parent = path.parent()?;
-    std::fs::create_dir_all(parent).ok()?;
-
-    let existed = path.exists();
-    let mut file = open_log_file(&path).ok()?;
-    if !existed {
-        restrict_log_permissions(&path);
-    }
-
-    let startup = format_startup_line(
-        version,
-        std::env::consts::OS,
-        std::env::consts::ARCH,
-        detect_graphics_backend(),
-    );
-    if writeln!(file, "{startup}").is_err() {
-        return None;
-    }
-
-    let _ = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_writer(Mutex::new(file))
-        .try_init();
-
-    Some(path)
-}
-
-/// Presence-only snapshot of proxy environment variables (values are never stored).
+/// Presence-only snapshot of proxy environment variables.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ProxyEnvFlags {
     pub http_proxy: bool,
@@ -176,204 +128,558 @@ impl ProxyEnvFlags {
     }
 }
 
-/// Inputs for building a shareable, secret-free support diagnostics report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SupportDoctorCheck {
+    pub id: String,
+    pub status_label_ru: &'static str,
+}
+
+/// Inputs for the secret-free support report. Every field is closed/typed or a
+/// boolean/number; free-form URLs, statuses, model names and doctor messages
+/// have no place in this structure.
 pub struct SupportDiagnosticsInput<'a> {
     pub version: &'a str,
-    pub os: &'a str,
-    pub arch: &'a str,
-    pub backend: &'a str,
-    pub api_base_url: &'a str,
+    pub os: OsKind,
+    pub arch: ArchKind,
+    pub graphics_backend: GraphicsBackend,
     pub has_api_key: bool,
-    pub exact_api_key: Option<&'a str>,
-    pub gateway_status: Option<&'a str>,
-    pub last_model: Option<&'a str>,
-    pub last_model_status: Option<&'a str>,
-    pub ffmpeg_summary: &'a str,
+    pub is_default_endpoint: bool,
+    pub ffmpeg_available: bool,
     pub proxy: ProxyEnvFlags,
-    pub doctor_report: Option<&'a DoctorReport>,
-    pub log_tail: &'a str,
+    pub doctor_checks: &'a [SupportDoctorCheck],
+    pub events: &'a [DiagRecord],
 }
 
-/// Masks API keys, Bearer tokens, URL userinfo credentials (`scheme://user:pass@host`),
-/// inline password/key assignments, and `Proxy-Authorization` values.
-pub fn redact_support_text(text: &str, exact_api_key: Option<&str>) -> String {
-    let mut out = redact_secrets(text);
-    if let Some(key) = exact_api_key.map(str::trim).filter(|k| k.len() >= 8)
-        && out.contains(key)
-    {
-        out = out.replace(key, "[REDACTED]");
+/// Typed diagnostics handle owned by `main` / `HubNeuroApp`.
+#[derive(Clone)]
+pub struct DiagnosticsHandle {
+    pub log_path: Option<PathBuf>,
+    pub logger: Arc<DiagLogger>,
+    pub sequencer: Arc<DiagSequencer>,
+    pub observed_prev_panic: bool,
+}
+
+impl DiagnosticsHandle {
+    pub fn emit_event(&self, event: DiagEvent) {
+        let record = self.sequencer.build(None, None, event);
+        self.logger.emit(record);
     }
-    out = redact_url_credentials(&out);
-    out = redact_key_value_secrets(&out);
-    out
+
+    pub fn emit_keyring(&self, result: hubneuro_core::diagnostics::KeyringOutcome, elapsed_ms: u64, worker_busy: bool) {
+        self.emit_event(DiagEvent::KeyringFinished(KeyringFields {
+            result,
+            elapsed_ms,
+            worker_busy,
+        }));
+    }
+
+    #[cfg(test)]
+    pub fn flush(&self, timeout: Duration) -> bool {
+        self.logger.flush(timeout)
+    }
+
+    /// Core agent handle sharing the same typed sink and sequencer.
+    pub fn core_handle(&self) -> hubneuro_core::diagnostics::DiagHandle {
+        let sink: Arc<dyn DiagSink> = self.logger.clone();
+        hubneuro_core::diagnostics::DiagHandle::new(sink, Arc::clone(&self.sequencer))
+    }
 }
 
-fn redact_url_credentials(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(pos) = rest.find("://") {
-        let after_scheme = pos + 3;
-        out.push_str(&rest[..after_scheme]);
-        let tail = &rest[after_scheme..];
-        let authority_end = tail
-            .find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '\'' | ')' | ']'))
-            .unwrap_or(tail.len());
-        let authority = &tail[..authority_end];
-        if let Some(at_pos) = authority.rfind('@') {
-            out.push_str("[REDACTED]@");
-            out.push_str(&authority[at_pos + 1..]);
-        } else {
-            out.push_str(authority);
+enum WriteMsg {
+    Line(String),
+}
+
+struct WriterState {
+    path: PathBuf,
+    file: Option<File>,
+    size: u64,
+    retry_at: Option<Instant>,
+}
+
+impl WriterState {
+    fn new(path: PathBuf) -> std::io::Result<Self> {
+        prune_expired(&path);
+        let file = open_private_file(&path)?;
+        let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+        Ok(Self {
+            path,
+            file: Some(file),
+            size,
+            retry_at: None,
+        })
+    }
+
+    fn write_line(&mut self, line: &str) {
+        if line.len() > MAX_DIAG_LINE_BYTES {
+            return;
         }
-        rest = &tail[authority_end..];
-    }
-    out.push_str(rest);
-    out
-}
-
-fn redact_key_value_secrets(text: &str) -> String {
-    const KEYS: &[&str] = &[
-        "proxy-authorization:",
-        "authorization:",
-        "proxy_password=",
-        "password=",
-        "api_key=",
-        "apikey=",
-        "token=",
-    ];
-    let mut out_lines = Vec::new();
-    for line in text.lines() {
-        let mut current = line.to_owned();
-        for key in KEYS {
-            let lower = current.to_ascii_lowercase();
-            if let Some(pos) = lower.find(key) {
-                let value_start = pos + key.len();
-                let tail = &current[value_start..];
-                let ws_len = tail
-                    .bytes()
-                    .take_while(|b| *b == b' ' || *b == b'\t')
-                    .count();
-                let after_ws = &tail[ws_len..];
-                let end_len = if key.ends_with(':') {
-                    after_ws.len()
-                } else {
-                    after_ws
-                        .find(|c: char| {
-                            c.is_whitespace() || matches!(c, ',' | ';' | '&' | '"' | '\'' | ')' | ']')
-                        })
-                        .unwrap_or(after_ws.len())
-                };
-                if end_len > 0 {
-                    let mut replaced = String::with_capacity(current.len());
-                    replaced.push_str(&current[..value_start + ws_len]);
-                    replaced.push_str("[REDACTED]");
-                    replaced.push_str(&after_ws[end_len..]);
-                    current = replaced;
+        let now = Instant::now();
+        if self.retry_at.is_some_and(|t| now < t) {
+            return;
+        }
+        if self.size.saturating_add(line.len() as u64) > DIAG_MAX_FILE_BYTES {
+            if let Some(mut file) = self.file.take() {
+                let _ = file.flush();
+                drop(file);
+            }
+            if rotate_archives(&self.path).is_err() {
+                self.retry_at = Some(Instant::now() + DIAG_ROTATE_BACKOFF);
+                return;
+            }
+            self.size = 0;
+            self.retry_at = None;
+        }
+        if self.file.is_none() {
+            match open_private_file(&self.path) {
+                Ok(file) => self.file = Some(file),
+                Err(_) => {
+                    self.retry_at = Some(Instant::now() + DIAG_ROTATE_BACKOFF);
+                    return;
                 }
             }
         }
-        out_lines.push(current);
-    }
-    if text.ends_with('\n') {
-        let mut joined = out_lines.join("\n");
-        joined.push('\n');
-        joined
-    } else {
-        out_lines.join("\n")
+        if let Some(file) = self.file.as_mut() {
+            if file.write_all(line.as_bytes()).is_ok() && file.flush().is_ok() {
+                self.size = self.size.saturating_add(line.len() as u64);
+            } else {
+                self.file = None;
+                self.retry_at = Some(Instant::now() + DIAG_ROTATE_BACKOFF);
+            }
+        }
     }
 }
 
-/// Reads up to the last `max_lines` lines from `path` (bounded to the trailing 64 KiB)
-/// and masks any secrets or proxy credentials.
-pub fn read_log_tail_redacted(
-    path: &Path,
-    max_lines: usize,
-    exact_api_key: Option<&str>,
-) -> String {
-    if max_lines == 0 {
-        return String::new();
+/// Non-blocking typed diagnostics logger with a 256-event ring and single writer.
+pub struct DiagLogger {
+    ring: Mutex<VecDeque<DiagRecord>>,
+    sender: Option<SyncSender<WriteMsg>>,
+    pending_dropped: AtomicU32,
+    pending_writes: Arc<AtomicUsize>,
+}
+
+impl DiagLogger {
+    pub fn try_new(path: Option<PathBuf>) -> std::io::Result<Self> {
+        Self::try_new_with_options(path, DIAG_CHANNEL_CAPACITY, Duration::ZERO)
+    }
+
+    fn try_new_with_options(
+        path: Option<PathBuf>,
+        capacity: usize,
+        writer_delay: Duration,
+    ) -> std::io::Result<Self> {
+        let pending_writes = Arc::new(AtomicUsize::new(0));
+        let sender = match path {
+            None => None,
+            Some(path) => {
+                let writer = WriterState::new(path)?;
+                let (tx, rx) = mpsc::sync_channel::<WriteMsg>(capacity.max(1));
+                let pending = Arc::clone(&pending_writes);
+                std::thread::Builder::new()
+                    .name("hubneuro-diag-writer".to_owned())
+                    .spawn(move || writer_loop(writer, rx, writer_delay, pending))?;
+                Some(tx)
+            }
+        };
+        Ok(Self {
+            ring: Mutex::new(VecDeque::with_capacity(DIAG_RING_CAPACITY)),
+            sender,
+            pending_dropped: AtomicU32::new(0),
+            pending_writes,
+        })
+    }
+
+    /// Ring-only logger used when no writable log path exists.
+    pub fn memory() -> Self {
+        Self {
+            ring: Mutex::new(VecDeque::with_capacity(DIAG_RING_CAPACITY)),
+            sender: None,
+            pending_dropped: AtomicU32::new(0),
+            pending_writes: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    pub fn recent_events(&self) -> Vec<DiagRecord> {
+        self.ring
+            .lock()
+            .map(|ring| ring.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Waits until queued writer messages are processed (bounded, test/support).
+    #[cfg(test)]
+    pub fn flush(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while self.pending_writes.load(Ordering::Acquire) > 0 {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        true
+    }
+
+    fn push_ring(&self, record: DiagRecord) {
+        if let Ok(mut ring) = self.ring.lock() {
+            if ring.len() >= DIAG_RING_CAPACITY {
+                ring.pop_front();
+            }
+            ring.push_back(record);
+        }
+    }
+
+    fn push_file(&self, line: String) {
+        let Some(sender) = self.sender.as_ref() else {
+            return;
+        };
+        self.pending_writes.fetch_add(1, Ordering::AcqRel);
+        match sender.try_send(WriteMsg::Line(line)) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
+                self.pending_writes.fetch_sub(1, Ordering::AcqRel);
+                self.pending_dropped.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+    }
+
+    fn emit_record(&self, record: DiagRecord) {
+        if !matches!(record.event, DiagEvent::EventsDropped { .. }) {
+            let dropped = self.pending_dropped.swap(0, Ordering::AcqRel);
+            if dropped > 0 {
+                let dropped_record = DiagRecord {
+                    schema: DIAG_SCHEMA_VERSION,
+                    timestamp_ms: hubneuro_core::diagnostics::now_unix_ms(),
+                    seq: record.seq,
+                    run_id: record.run_id,
+                    turn_id: record.turn_id,
+                    correlation_id: record.correlation_id,
+                    event: DiagEvent::EventsDropped { count: dropped },
+                };
+                if let Some(line) = dropped_record.to_jsonl_line() {
+                    self.push_ring(dropped_record);
+                    self.push_file(line);
+                }
+            }
+        }
+        if let Some(line) = record.to_jsonl_line() {
+            self.push_ring(record);
+            self.push_file(line);
+        }
+    }
+}
+
+impl DiagSink for DiagLogger {
+    fn emit(&self, record: DiagRecord) {
+        self.emit_record(record);
+    }
+}
+
+/// Initializes typed diagnostics at the default private log location.
+pub fn init_diagnostics(version: &str) -> DiagnosticsHandle {
+    // Keep framework/subscriber free text out of app.log; diagnostics are typed JSONL only.
+    let _ = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(std::io::sink)
+        .try_init();
+    match log_file_path() {
+        Some(path) => init_diagnostics_at(version, path),
+        None => empty_handle(false),
+    }
+}
+
+/// Initializes diagnostics at an explicit log path (also used by tests).
+pub fn init_diagnostics_at(version: &str, log_path: PathBuf) -> DiagnosticsHandle {
+    let logger = DiagLogger::try_new(Some(log_path.clone()));
+    let (logger, log_path) = match logger {
+        Ok(logger) => (Arc::new(logger), Some(log_path)),
+        Err(_) => (Arc::new(DiagLogger::memory()), None),
+    };
+    let observed_prev_panic = log_path
+        .as_deref()
+        .and_then(Path::parent)
+        .is_some_and(consume_panic_marker);
+    let backend = GraphicsBackend::from_label(detect_graphics_backend());
+    let sequencer = Arc::new(DiagSequencer::new(RunNonce::generate()));
+    let handle = DiagnosticsHandle {
+        log_path,
+        logger,
+        sequencer,
+        observed_prev_panic,
+    };
+    if observed_prev_panic {
+        handle.emit_event(DiagEvent::PanicObserved(PanicFields {
+            component: PanicComponent::App,
+            phase: PanicPhase::Runtime,
+        }));
+    }
+    handle.emit_event(DiagEvent::Startup(StartupFields::current(
+        version,
+        backend,
+        SCHEMA_VERSION as u32,
+    )));
+    handle
+}
+
+fn empty_handle(observed_prev_panic: bool) -> DiagnosticsHandle {
+    DiagnosticsHandle {
+        log_path: None,
+        logger: Arc::new(DiagLogger::memory()),
+        sequencer: Arc::new(DiagSequencer::new(RunNonce::generate())),
+        observed_prev_panic,
+    }
+}
+
+/// Installs the panic hook once. The hook never inspects the payload, paths,
+/// or backtrace and never waits on the logger or any mutex.
+pub fn install_panic_hook_once() {
+    static INSTALLED: AtomicBool = AtomicBool::new(false);
+    static REENTER: AtomicBool = AtomicBool::new(false);
+    if INSTALLED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let marker_dir = log_file_path().and_then(|p| p.parent().map(Path::to_path_buf));
+    std::panic::set_hook(Box::new(move |_| {
+        if REENTER.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if let Some(dir) = marker_dir.as_deref() {
+            write_panic_marker_best_effort(dir);
+        }
+        REENTER.store(false, Ordering::Release);
+    }));
+}
+
+fn write_panic_marker_best_effort(dir: &Path) {
+    let _ = write_panic_marker_in_dir(dir);
+}
+
+fn write_panic_marker_in_dir(dir: &Path) -> std::io::Result<()> {
+    ensure_private_dir(dir)?;
+    let marker = dir.join(PANIC_MARKER_NAME);
+    ensure_not_symlink(&marker)?;
+    let mut options = OpenOptions::new();
+    options.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&marker)?;
+    restrict_file_permissions(&marker);
+    file.write_all(b"panic\n")?;
+    file.flush()
+}
+
+fn consume_panic_marker(dir: &Path) -> bool {
+    let marker = dir.join(PANIC_MARKER_NAME);
+    let Ok(meta) = fs::symlink_metadata(&marker) else {
+        return false;
+    };
+    if !meta.file_type().is_file() {
+        return false;
+    }
+    let observed = fs::read_to_string(&marker).is_ok();
+    let _ = fs::remove_file(&marker);
+    observed
+}
+
+fn writer_loop(
+    mut writer: WriterState,
+    rx: mpsc::Receiver<WriteMsg>,
+    delay: Duration,
+    pending: Arc<AtomicUsize>,
+) {
+    while let Ok(msg) = rx.recv() {
+        if !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
+        match msg {
+            WriteMsg::Line(line) => writer.write_line(&line),
+        }
+        pending.fetch_sub(1, Ordering::AcqRel);
+    }
+    if let Some(mut file) = writer.file.take() {
+        let _ = file.flush();
+    }
+}
+
+/// Reads valid schema-v1 JSONL events from a bounded tail of archives and app.log.
+pub fn read_recent_events(log_path: &Path) -> Vec<DiagRecord> {
+    let mut out = Vec::new();
+    for archive_no in (1..=DIAG_MAX_ARCHIVES).rev() {
+        let path = archive_path(log_path, archive_no);
+        out.extend(read_tail_records(&path));
+    }
+    out.extend(read_tail_records(log_path));
+    dedup_sorted_events(out)
+}
+
+/// Combines the in-memory ring with a bounded JSONL tail, deduplicated.
+pub fn collect_recent_events(logger: &DiagLogger, log_path: Option<&Path>) -> Vec<DiagRecord> {
+    let mut events = logger.recent_events();
+    if let Some(path) = log_path {
+        events.extend(read_recent_events(path));
+    }
+    dedup_sorted_events(events)
+}
+
+fn dedup_sorted_events(mut events: Vec<DiagRecord>) -> Vec<DiagRecord> {
+    events.sort_by_key(|r| (r.timestamp_ms, r.seq));
+    let mut seen = std::collections::BTreeSet::new();
+    events.retain(|r| seen.insert((r.run_id.to_hex(), r.seq)));
+    if events.len() > 200 {
+        let start = events.len() - 200;
+        events.drain(0..start);
+    }
+    events
+}
+
+fn read_tail_records(path: &Path) -> Vec<DiagRecord> {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Vec::new();
     }
     let Ok(mut file) = File::open(path) else {
-        return "Лог app.log пока не создан или недоступен.".to_owned();
+        return Vec::new();
     };
     let Ok(meta) = file.metadata() else {
-        return "Не удалось прочитать метаданные app.log.".to_owned();
+        return Vec::new();
     };
-    let file_len = meta.len();
-    let start = file_len.saturating_sub(DIAGNOSTICS_LOG_MAX_READ_BYTES);
+    if !meta.is_file() {
+        return Vec::new();
+    }
+    let len = meta.len();
+    let start = len.saturating_sub(DIAG_READ_TAIL_BYTES);
     if file.seek(SeekFrom::Start(start)).is_err() {
-        return "Не удалось перейти к хвосту app.log.".to_owned();
+        return Vec::new();
     }
     let mut buf = Vec::new();
     if file.read_to_end(&mut buf).is_err() {
-        return "Не удалось прочитать хвост app.log.".to_owned();
+        return Vec::new();
     }
-    let lossy = String::from_utf8_lossy(&buf);
-    let mut lines: Vec<&str> = lossy.lines().collect();
+    let text = String::from_utf8_lossy(&buf);
+    let mut lines: Vec<&str> = text.lines().collect();
     if start > 0 && !lines.is_empty() {
         lines.remove(0);
     }
-    let tail_start = lines.len().saturating_sub(max_lines);
-    let selected = &lines[tail_start..];
-    if selected.is_empty() {
-        return "Лог app.log пуст.".to_owned();
+    let mut out = Vec::new();
+    for line in lines {
+        if let Some(rec) = DiagRecord::from_jsonl_line(line)
+            && rec.event.is_support_relevant()
+        {
+            out.push(rec);
+        }
     }
-    selected
-        .iter()
-        .map(|line| redact_support_text(line, exact_api_key))
-        .collect::<Vec<_>>()
-        .join("\n")
+    out
 }
 
-/// Formats a compact secret-free diagnostics report safe to paste into support chat.
+/// Formats a secret-free support diagnostics report from cached safe state and typed events.
 pub fn build_support_diagnostics_report(input: &SupportDiagnosticsInput<'_>) -> String {
     let mut lines = Vec::new();
     lines.push("Диагностика HubNeuro Desktop (без ключей и паролей)".to_owned());
     lines.push(format!("Версия: {}", input.version));
     lines.push(format!(
         "ОС: {} ({}), графика: {}",
-        input.os, input.arch, input.backend
+        os_label(input.os),
+        arch_label(input.arch),
+        input.graphics_backend.as_str()
     ));
     lines.push(format!(
-        "Шлюз: {} | ключ: {} | статус: {}",
-        input.api_base_url.trim(),
-        if input.has_api_key {
-            "задан"
-        } else {
-            "отсутствует"
-        },
-        input.gateway_status.unwrap_or("неизвестен"),
+        "Ключ API: {} · эндпоинт: {}",
+        if input.has_api_key { "задан" } else { "отсутствует" },
+        if input.is_default_endpoint { "HubNeuro" } else { "пользовательский" }
     ));
-    let model = input.last_model.unwrap_or("не выбрана");
-    let model_status = input.last_model_status.unwrap_or("нет данных");
-    lines.push(format!("Модель: {model} ({model_status})"));
-    lines.push(format!("FFmpeg: {}", input.ffmpeg_summary));
+    lines.push(format!(
+        "FFmpeg для рендера: {}",
+        if input.ffmpeg_available { "доступен" } else { "недоступен" }
+    ));
     lines.push(format!("Прокси (только наличие): {}", input.proxy.format_ru()));
 
-    if let Some(report) = input.doctor_report {
-        lines.push("Проверки ядра (паритет с hub doctor --json):".to_owned());
-        for check in &report.checks {
+    if !input.doctor_checks.is_empty() {
+        lines.push("Проверки ядра:".to_owned());
+        for check in input.doctor_checks {
             lines.push(format!(
-                "- [{}] {}: {}",
-                check.status.label_ru(),
-                check.id,
-                check.message_ru
+                "- [{}] {}",
+                check.status_label_ru,
+                sanitize_id(&check.id)
             ));
         }
     }
 
-    lines.push(format!(
-        "Последние {} строк app.log:",
-        DIAGNOSTICS_LOG_TAIL_LINES
-    ));
-    let tail = input.log_tail.trim();
+    let events: Vec<&DiagRecord> = input
+        .events
+        .iter()
+        .filter(|r| r.event.is_support_relevant())
+        .collect();
+    if let Some(last_fail) = events
+        .iter()
+        .rev()
+        .find(|r| matches!(r.event, DiagEvent::TurnFinished(_)) && r.event.is_problem())
+    {
+        lines.push(format!(
+            "Последний неуспешный ход: #{} {}",
+            last_fail.seq,
+            event_json(&last_fail.event)
+        ));
+    }
+
+    let start = events.len().saturating_sub(20);
+    let tail = &events[start..];
+    lines.push(format!("Полезные события ({}):", tail.len()));
     if tail.is_empty() {
         lines.push("(пусто)".to_owned());
     } else {
-        lines.push(tail.to_owned());
+        let mut collapsed: Vec<(String, String, u32)> = Vec::new();
+        for rec in tail {
+            let key = event_json(&rec.event);
+            let rendered = format!("#{} {}ms {}", rec.seq, rec.timestamp_ms, key);
+            if rec.event.is_problem()
+                && let Some(last) = collapsed.last_mut()
+                && last.0 == key
+            {
+                last.2 = last.2.saturating_add(1);
+                continue;
+            }
+            collapsed.push((key, rendered, 1));
+        }
+        for (_, rendered, count) in collapsed {
+            if count > 1 {
+                lines.push(format!("{rendered} ×{count}"));
+            } else {
+                lines.push(rendered);
+            }
+        }
     }
+    lines.join("\n")
+}
 
-    redact_support_text(&lines.join("\n"), input.exact_api_key)
+fn event_json(event: &DiagEvent) -> String {
+    let text = serde_json::to_string(event).unwrap_or_else(|_| "\"unknown\"".to_owned());
+    text.chars().take(240).collect()
+}
+
+fn sanitize_id(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control())
+        .take(64)
+        .collect()
+}
+
+fn os_label(os: OsKind) -> &'static str {
+    match os {
+        OsKind::Windows => "windows",
+        OsKind::Linux => "linux",
+        OsKind::Macos => "macos",
+        OsKind::Other => "other",
+    }
+}
+
+fn arch_label(arch: ArchKind) -> &'static str {
+    match arch {
+        ArchKind::X86_64 => "x86_64",
+        ArchKind::Aarch64 => "aarch64",
+        ArchKind::Other => "other",
+    }
 }
 
 fn env_dir(key: &str) -> Option<PathBuf> {
@@ -382,170 +688,510 @@ fn env_dir(key: &str) -> Option<PathBuf> {
         return None;
     }
     let path = PathBuf::from(value);
-    // XDG relative paths are invalid and must be ignored; absolute prefs only.
-    if path.is_absolute() {
-        Some(path)
-    } else {
-        None
-    }
+    path.is_absolute().then_some(path)
 }
 
 fn env_present(key: &str) -> bool {
     std::env::var_os(key).is_some_and(|value| !value.is_empty())
 }
 
-fn open_log_file(path: &Path) -> std::io::Result<File> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        let mut options = OpenOptions::new();
-        options.create(true).append(true).mode(0o600);
-        options.open(path)
-    }
+fn archive_path(path: &Path, index: usize) -> PathBuf {
+    let mut name = path
+        .file_name()
+        .map(|s| s.to_os_string())
+        .unwrap_or_default();
+    name.push(format!(".{index}"));
+    path.with_file_name(name)
+}
 
-    #[cfg(not(unix))]
-    {
-        OpenOptions::new().create(true).append(true).open(path)
+fn ensure_not_symlink(path: &Path) -> std::io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "diagnostic log symlink blocked",
+        )),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
     }
 }
 
-fn restrict_log_permissions(path: &Path) {
+fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
+    ensure_not_symlink(dir)?;
+    #[cfg(unix)]
+    let existed = dir.exists();
+    fs::create_dir_all(dir)?;
+    ensure_not_symlink(dir)?;
+    #[cfg(unix)]
+    if !existed {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+fn restrict_file_permissions(path: &Path) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
     }
-
     #[cfg(not(unix))]
     {
         let _ = path;
     }
 }
 
+fn open_private_file(path: &Path) -> std::io::Result<File> {
+    if let Some(parent) = path.parent() {
+        ensure_private_dir(parent)?;
+    }
+    ensure_not_symlink(path)?;
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let file = options.open(path)?;
+    restrict_file_permissions(path);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let opened = file.metadata()?;
+        let on_disk = fs::symlink_metadata(path)?;
+        if on_disk.file_type().is_symlink()
+            || opened.dev() != on_disk.dev()
+            || opened.ino() != on_disk.ino()
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "diagnostic log changed during open",
+            ));
+        }
+    }
+    Ok(file)
+}
+
+fn rotating_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".rotating");
+    PathBuf::from(name)
+}
+
+fn archive_rotating_file<F>(
+    path: &Path,
+    rotating: &Path,
+    rename_fn: &mut F,
+) -> std::io::Result<()>
+where
+    F: FnMut(&Path, &Path) -> std::io::Result<()>,
+{
+    match fs::symlink_metadata(rotating) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "rotating log path is not a regular file",
+                ));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    }
+    for extra in (DIAG_MAX_ARCHIVES + 1)..=(DIAG_MAX_ARCHIVES + 2) {
+        let _ = fs::remove_file(archive_path(path, extra));
+    }
+    for index in (2..=DIAG_MAX_ARCHIVES).rev() {
+        let src = archive_path(path, index - 1);
+        let dst = archive_path(path, index);
+        if fs::symlink_metadata(&src).is_ok() {
+            match fs::remove_file(&dst) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+            }
+            rename_fn(&src, &dst)?;
+        }
+    }
+    let dst = archive_path(path, 1);
+    match fs::remove_file(&dst) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    rename_fn(rotating, &dst)?;
+    Ok(())
+}
+
+fn rotate_archives_with_rename<F>(path: &Path, mut rename_fn: F) -> std::io::Result<()>
+where
+    F: FnMut(&Path, &Path) -> std::io::Result<()>,
+{
+    let rotating = rotating_path(path);
+    // Recover a leftover `.rotating` from a previous crash/restart before touching active.
+    if fs::symlink_metadata(&rotating).is_ok() {
+        archive_rotating_file(path, &rotating, &mut rename_fn)?;
+    }
+    if fs::symlink_metadata(path).is_ok() {
+        rename_fn(path, &rotating)?;
+    }
+    if fs::symlink_metadata(&rotating).is_ok() {
+        archive_rotating_file(path, &rotating, &mut rename_fn)?;
+    }
+    prune_total_bytes(path);
+    Ok(())
+}
+
+fn rotate_archives(path: &Path) -> std::io::Result<()> {
+    rotate_archives_with_rename(path, |src, dst| fs::rename(src, dst))
+}
+
+fn prune_total_bytes(path: &Path) {
+    let size_of = |p: &Path| fs::metadata(p).ok().map(|m| m.len()).unwrap_or(0);
+    let mut total = size_of(path);
+    for index in 1..=DIAG_MAX_ARCHIVES {
+        total = total.saturating_add(size_of(&archive_path(path, index)));
+    }
+    for index in (1..=DIAG_MAX_ARCHIVES).rev() {
+        if total <= DIAG_MAX_TOTAL_BYTES {
+            break;
+        }
+        let archive = archive_path(path, index);
+        let len = size_of(&archive);
+        if fs::remove_file(&archive).is_ok() {
+            total = total.saturating_sub(len);
+        }
+    }
+}
+
+fn prune_expired(path: &Path) {
+    let now = SystemTime::now();
+    let max_age = Duration::from_secs(DIAG_MAX_AGE_DAYS * 24 * 60 * 60);
+    let mut targets = vec![path.to_path_buf(), rotating_path(path)];
+    for index in 1..=DIAG_MAX_ARCHIVES {
+        targets.push(archive_path(path, index));
+    }
+    for target in targets {
+        let Ok(meta) = fs::symlink_metadata(&target) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        if now.duration_since(modified).unwrap_or_default() > max_age {
+            let _ = fs::remove_file(target);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hubneuro_core::diagnostics::{
+        TurnFinishFields, TurnResultKind, UpdateCheckDiagFields, UpdateCheckOutcome,
+    };
+    use std::sync::atomic::{AtomicU64, Ordering};
 
-    #[test]
-    fn log_file_path_matches_current_os_layout() {
-        let path = log_file_path().expect("test environment must expose a home or state directory");
-        let rendered = path.to_string_lossy();
-        assert!(path.is_absolute(), "log path must be absolute: {rendered}");
+    static NEXT_TMP: AtomicU64 = AtomicU64::new(1);
 
-        #[cfg(target_os = "windows")]
-        assert!(
-            rendered.ends_with(r"HubNeuro\logs\app.log"),
-            "unexpected Windows log path: {rendered}"
-        );
-
-        #[cfg(target_os = "macos")]
-        assert!(
-            rendered.ends_with("Library/Logs/HubNeuro/app.log"),
-            "unexpected macOS log path: {rendered}"
-        );
-
-        #[cfg(all(unix, not(target_os = "macos")))]
-        assert!(
-            rendered.ends_with("hubneuro/logs/app.log"),
-            "unexpected Unix log path: {rendered}"
-        );
-    }
-
-    #[test]
-    fn format_startup_line_keeps_metadata_and_masks_keys() {
-        let plain = format_startup_line("0.1.0", "linux", "x86_64", "wayland");
-        assert!(plain.contains("version=0.1.0"), "missing version: {plain}");
-        assert!(plain.contains("os=linux"), "missing os: {plain}");
-        assert!(plain.contains("arch=x86_64"), "missing arch: {plain}");
-        assert!(plain.contains("backend=wayland"), "missing backend: {plain}");
-        assert_eq!(plain.lines().count(), 1, "startup line must be single-line");
-
-        let leaked = format!("hub_sk_{}{}", "0123456789abcdef", "fedcba9876543210");
-        let line = format_startup_line(&format!("0.1.0-{leaked}"), "linux", "x86_64", "x11");
-        assert!(!line.contains(&leaked), "raw key leaked: {line}");
-        assert!(line.contains("hub_sk_[REDACTED]"), "key not masked: {line}");
-        assert!(line.contains("version=0.1.0-"), "version prefix lost: {line}");
-    }
-
-    #[test]
-    fn detect_graphics_backend_returns_non_empty_label() {
-        let backend = detect_graphics_backend();
-        assert!(!backend.trim().is_empty());
-        #[cfg(target_os = "windows")]
-        assert_eq!(backend, "dx11");
-        #[cfg(target_os = "macos")]
-        assert_eq!(backend, "metal");
-        #[cfg(all(unix, not(target_os = "macos")))]
-        assert!(matches!(backend, "wayland" | "x11" | "headless"));
-    }
-
-    #[test]
-    fn support_diagnostics_redacts_keys_proxy_creds_and_caps_log_tail() {
-        let key = format!("hub_sk_{}", "0123456789abcdef".repeat(2));
-        let custom_key = "custom-secret-token-xyz-987654";
-        let log_path = std::env::temp_dir().join(format!(
-            "hubneuro-diag-tail-{}.log",
+    fn temp_dir(label: &str) -> PathBuf {
+        let id = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "hubneuro-app-diag-{label}-{}-{id}",
             std::process::id()
         ));
-        let mut raw_lines = Vec::new();
-        for idx in 1..=25 {
-            raw_lines.push(format!("line {idx}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    fn sample_record(seq: u64, event: DiagEvent) -> DiagRecord {
+        DiagRecord {
+            schema: DIAG_SCHEMA_VERSION,
+            timestamp_ms: 1000 + seq,
+            seq,
+            run_id: RunNonce::from_bytes([7; 16]),
+            turn_id: Some(1),
+            correlation_id: None,
+            event,
         }
-        raw_lines.push(format!("leaked key={key}"));
-        raw_lines.push(format!("custom {custom_key}"));
-        raw_lines.push("proxy http://alice:s3cr3t@proxy.example:8080 failed".to_owned());
-        raw_lines.push("socks5://bob:pw99@127.0.0.1:1080 timeout".to_owned());
-        raw_lines.push("Proxy-Authorization: Basic dXNlcjpwYXNz".to_owned());
-        raw_lines.push("connect password=hunter2 refused".to_owned());
-        std::fs::write(&log_path, raw_lines.join("\n")).expect("write temp log");
+    }
 
-        let tail = read_log_tail_redacted(&log_path, DIAGNOSTICS_LOG_TAIL_LINES, Some(custom_key));
-        let _ = std::fs::remove_file(&log_path);
+    #[test]
+    fn rotates_over_one_mib_and_keeps_total_bounded() {
+        let dir = temp_dir("rotate");
+        let path = dir.join("app.log");
+        fs::write(&path, vec![b'x'; (DIAG_MAX_FILE_BYTES as usize) + 10]).expect("seed log");
+        for idx in 1..=DIAG_MAX_ARCHIVES {
+            fs::write(archive_path(&path, idx), vec![b'y'; DIAG_MAX_FILE_BYTES as usize])
+                .expect("seed archive");
+        }
+        let logger = DiagLogger::try_new(Some(path.clone())).expect("logger");
+        logger.emit(sample_record(
+            1,
+            DiagEvent::TurnFinished(TurnFinishFields {
+                result: TurnResultKind::Completed,
+                elapsed_ms: 1,
+                steps: 1,
+                retry_count: 0,
+            }),
+        ));
+        assert!(logger.flush(Duration::from_secs(2)));
+        assert!(path.exists());
+        assert!(archive_path(&path, 1).exists());
+        assert!(archive_path(&path, 3).exists());
+        assert!(!archive_path(&path, 4).exists());
+        let total: u64 = std::iter::once(path.clone())
+            .chain((1..=DIAG_MAX_ARCHIVES).map(|n| archive_path(&path, n)))
+            .filter_map(|p| fs::metadata(p).ok().map(|m| m.len()))
+            .sum();
+        assert!(total <= DIAG_MAX_TOTAL_BYTES, "total={total}");
+        let _ = fs::remove_dir_all(&dir);
+    }
 
-        assert_eq!(tail.lines().count(), DIAGNOSTICS_LOG_TAIL_LINES);
-        assert!(!tail.contains("line 1\n"));
-        assert!(!tail.contains(&key));
-        assert!(!tail.contains(custom_key));
-        assert!(!tail.contains("alice:s3cr3t"));
-        assert!(!tail.contains("s3cr3t"));
-        assert!(!tail.contains("bob:pw99"));
-        assert!(!tail.contains("dXNlcjpwYXNz"));
-        assert!(!tail.contains("hunter2"));
-        assert!(tail.contains("[REDACTED]"));
+    #[test]
+    fn rotate_archives_preserves_history_when_active_file_is_locked() {
+        let dir = temp_dir("rotate-locked");
+        let path = dir.join("app.jsonl");
+        fs::write(&path, b"active\n").expect("active log");
+        fs::write(archive_path(&path, 1), b"h1\n").expect("archive 1");
+        fs::write(archive_path(&path, 2), b"h2\n").expect("archive 2");
+        fs::write(archive_path(&path, 3), b"h3\n").expect("archive 3");
+        for _ in 0..5 {
+            let result = rotate_archives_with_rename(&path, |src, dst| {
+                if src == path {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "active log is locked",
+                    ))
+                } else {
+                    fs::rename(src, dst)
+                }
+            });
+            assert!(result.is_err());
+            assert_eq!(fs::read(&path).expect("active"), b"active\n");
+            assert_eq!(fs::read(archive_path(&path, 1)).expect("archive 1"), b"h1\n");
+            assert_eq!(fs::read(archive_path(&path, 2)).expect("archive 2"), b"h2\n");
+            assert_eq!(fs::read(archive_path(&path, 3)).expect("archive 3"), b"h3\n");
+        }
+        rotate_archives(&path).expect("rotate after unlock");
+        assert!(!path.exists());
+        assert_eq!(fs::read(archive_path(&path, 1)).expect("archive 1"), b"active\n");
+        assert_eq!(fs::read(archive_path(&path, 2)).expect("archive 2"), b"h1\n");
+        assert_eq!(fs::read(archive_path(&path, 3)).expect("archive 3"), b"h2\n");
+        assert!(!archive_path(&path, 4).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
 
+    #[test]
+    fn rotate_archives_recovers_orphaned_rotating_file_instead_of_deleting() {
+        let dir = temp_dir("rotate-orphan");
+        let path = dir.join("app.jsonl");
+        fs::write(&path, b"new-active\n").expect("active log");
+        fs::write(rotating_path(&path), b"orphan\n").expect("orphan rotating");
+        fs::write(archive_path(&path, 1), b"h1\n").expect("archive 1");
+        fs::write(archive_path(&path, 2), b"h2\n").expect("archive 2");
+        rotate_archives(&path).expect("rotate with orphan");
+        assert!(!path.exists());
+        assert!(!rotating_path(&path).exists());
+        assert_eq!(
+            fs::read(archive_path(&path, 1)).expect("archive 1"),
+            b"new-active\n"
+        );
+        assert_eq!(fs::read(archive_path(&path, 2)).expect("archive 2"), b"orphan\n");
+        assert_eq!(fs::read(archive_path(&path, 3)).expect("archive 3"), b"h1\n");
+        let _ = fs::remove_dir_all(&dir);
+
+        let dir = temp_dir("rotate-orphan-locked");
+        let path = dir.join("app.jsonl");
+        fs::write(&path, b"locked\n").expect("active log");
+        fs::write(rotating_path(&path), b"orphan2\n").expect("orphan rotating");
+        fs::write(archive_path(&path, 1), b"a1\n").expect("archive 1");
+        fs::write(archive_path(&path, 2), b"a2\n").expect("archive 2");
+        for _ in 0..5 {
+            let result = rotate_archives_with_rename(&path, |src, dst| {
+                if src == path {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "active log is locked",
+                    ))
+                } else {
+                    fs::rename(src, dst)
+                }
+            });
+            assert!(result.is_err());
+            assert_eq!(fs::read(&path).expect("active"), b"locked\n");
+            assert!(!rotating_path(&path).exists());
+            assert_eq!(
+                fs::read(archive_path(&path, 1)).expect("archive 1"),
+                b"orphan2\n"
+            );
+            assert_eq!(fs::read(archive_path(&path, 2)).expect("archive 2"), b"a1\n");
+            assert_eq!(fs::read(archive_path(&path, 3)).expect("archive 3"), b"a2\n");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn channel_overflow_emits_events_dropped() {
+        let dir = temp_dir("drop");
+        let path = dir.join("app.log");
+        let logger = DiagLogger::try_new_with_options(
+            Some(path.clone()),
+            1,
+            Duration::from_millis(50),
+        )
+        .expect("logger");
+        for seq in 1..=4 {
+            logger.emit(sample_record(
+                seq,
+                DiagEvent::KeyringFinished(KeyringFields {
+                    result: hubneuro_core::diagnostics::KeyringOutcome::Ok,
+                    elapsed_ms: seq,
+                    worker_busy: false,
+                }),
+            ));
+        }
+        assert!(logger.flush(Duration::from_secs(2)));
+        logger.emit(sample_record(
+            5,
+            DiagEvent::TurnFinished(TurnFinishFields {
+                result: TurnResultKind::Completed,
+                elapsed_ms: 1,
+                steps: 1,
+                retry_count: 0,
+            }),
+        ));
+        assert!(logger.flush(Duration::from_secs(2)));
+        let events = logger.recent_events();
+        assert!(events.iter().any(|r| matches!(r.event, DiagEvent::EventsDropped { count } if count > 0)));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_log_path_is_rejected() {
+        use std::os::unix::fs::symlink;
+        let dir = temp_dir("symlink");
+        let target = dir.join("target.log");
+        fs::write(&target, b"").expect("target");
+        let link = dir.join("app.log");
+        symlink(&target, &link).expect("symlink");
+        assert!(DiagLogger::try_new(Some(link)).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn free_text_and_unknown_schema_are_ignored_in_reader_and_report() {
+        let dir = temp_dir("filter");
+        let path = dir.join("app.log");
+        let valid = sample_record(
+            1,
+            DiagEvent::TurnFinished(TurnFinishFields {
+                result: TurnResultKind::RateLimited,
+                elapsed_ms: 5,
+                steps: 2,
+                retry_count: 1,
+            }),
+        );
+        let mut body = String::from("free-text line with secret hub_sk_0123456789\n");
+        body.push_str(
+            "{\"schema\":99,\"event\":\"startup\",\"timestamp_ms\":1,\"seq\":1,\"run_id\":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}\n",
+        );
+        body.push_str(&valid.to_jsonl_line().expect("line"));
+        fs::write(&path, body).expect("write");
+        let events = read_recent_events(&path);
+        assert_eq!(events.len(), 1);
         let report = build_support_diagnostics_report(&SupportDiagnosticsInput {
-            version: "0.1.0",
-            os: "windows",
-            arch: "x86_64",
-            backend: "dx11",
-            api_base_url: "https://api.example.invalid/v1",
+            version: "0.1.2",
+            os: OsKind::Linux,
+            arch: ArchKind::X86_64,
+            graphics_backend: GraphicsBackend::Wayland,
             has_api_key: true,
-            exact_api_key: Some(custom_key),
-            gateway_status: Some("Работает"),
-            last_model: Some("deepseek"),
-            last_model_status: Some("Работает · 0.8с"),
-            ffmpeg_summary: "не найден (экспорт комплекта работает без FFmpeg)",
-            proxy: ProxyEnvFlags {
-                http_proxy: false,
-                https_proxy: true,
-                all_proxy: false,
-                no_proxy: true,
-            },
-            doctor_report: None,
-            log_tail: &tail,
+            is_default_endpoint: true,
+            ffmpeg_available: false,
+            proxy: ProxyEnvFlags::default(),
+            doctor_checks: &[SupportDoctorCheck {
+                id: "api_config".to_owned(),
+                status_label_ru: "OK",
+            }],
+            events: &events,
         });
+        assert!(report.contains("rate_limited") || report.contains("RateLimited") || report.contains("rate"));
+        assert!(!report.contains("hub_sk_0123456789"));
+        assert!(!report.contains("free-text"));
+        let _ = fs::remove_dir_all(&dir);
+    }
 
-        assert!(report.contains("Версия: 0.1.0"));
-        assert!(report.contains("ОС: windows (x86_64), графика: dx11"));
-        assert!(report.contains("deepseek (Работает · 0.8с)"));
-        assert!(report.contains("FFmpeg: не найден"));
+    #[test]
+    fn support_report_does_not_expose_free_form_inputs_and_collapses_warnings() {
+        let events = vec![
+            sample_record(
+                1,
+                DiagEvent::UpdateCheckFinished(UpdateCheckDiagFields {
+                    outcome: UpdateCheckOutcome::OfflineOrTimeout,
+                    elapsed_ms: 10,
+                }),
+            ),
+            sample_record(
+                2,
+                DiagEvent::UpdateCheckFinished(UpdateCheckDiagFields {
+                    outcome: UpdateCheckOutcome::OfflineOrTimeout,
+                    elapsed_ms: 10,
+                }),
+            ),
+        ];
+        let report = build_support_diagnostics_report(&SupportDiagnosticsInput {
+            version: "0.1.2",
+            os: OsKind::Windows,
+            arch: ArchKind::X86_64,
+            graphics_backend: GraphicsBackend::Dx11,
+            has_api_key: false,
+            is_default_endpoint: false,
+            ffmpeg_available: false,
+            proxy: ProxyEnvFlags {
+                https_proxy: true,
+                ..Default::default()
+            },
+            doctor_checks: &[],
+            events: &events,
+        });
         assert!(report.contains("HTTPS_PROXY=задан"));
-        assert!(report.contains("NO_PROXY=задан"));
-        assert!(report.contains("HTTP_PROXY=нет"));
-        assert!(!report.contains(&key));
-        assert!(!report.contains(custom_key));
-        assert!(!report.contains("s3cr3t"));
-        assert!(!report.contains("pw99"));
-        assert!(!report.contains("hunter2"));
+        assert!(report.contains("пользовательский"));
+        assert!(!report.contains("api.example"));
+        assert!(!report.contains("deepseek"));
+        assert!(!report.contains("ffmpeg version"));
+        assert!(report.contains("×2"), "consecutive identical warnings must collapse: {report}");
+    }
+
+    #[test]
+    fn panic_marker_roundtrip_is_consumed_once() {
+        let dir = temp_dir("panic");
+        write_panic_marker_in_dir(&dir).expect("write marker");
+        assert!(dir.join(PANIC_MARKER_NAME).exists());
+        assert!(consume_panic_marker(&dir));
+        assert!(!dir.join(PANIC_MARKER_NAME).exists());
+        assert!(!consume_panic_marker(&dir));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn init_diagnostics_at_writes_typed_startup_and_observed_panic() {
+        let dir = temp_dir("init");
+        let path = dir.join("app.log");
+        write_panic_marker_in_dir(&dir).expect("marker");
+        let handle = init_diagnostics_at("0.1.2", path.clone());
+        assert!(handle.observed_prev_panic);
+        assert!(handle.flush(Duration::from_secs(2)));
+        let events = collect_recent_events(&handle.logger, Some(&path));
+        assert!(events.iter().any(|r| matches!(r.event, DiagEvent::PanicObserved(_))));
+        assert!(events.iter().any(|r| matches!(r.event, DiagEvent::Startup(_))));
+        assert!(!dir.join(PANIC_MARKER_NAME).exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

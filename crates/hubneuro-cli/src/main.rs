@@ -1,27 +1,31 @@
 #![forbid(unsafe_code)]
 
+mod eval;
+
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand, ValueEnum};
 use hubneuro_core::{
-    AgentContext, AgentEvent, AppConfig, ApprovalChoice, CheckpointError, CheckpointManager,
-    ConsentStatus, ConsentStore, DEFAULT_API_BASE_URL, DoctorInput, GatewayClient, GatewayError,
-    ImageSize, KeyringWithFallback, LiveQuotaSnapshot, MediaClientConfig, MediaQuotaTracker,
-    MemoryKind, MemoryOrigin, RateLimitKind, SecretString, SessionGrants, Storage, StorageError,
-    TokenBudget, ToolExecutionStatus, TurnOptions, UserMode, VerifiedExecutable, VoicePreset,
-    WorkspaceJail, add_memory_entry, canonical_endpoint_origin, clear_folder_memory,
-    default_media_root, default_runtimes_dir, delete_memory_entry, detect_ffmpeg,
-    export_storyboard_bundle, generate_image, generate_speech_chunks_resumable,
+    AgentContext, AppConfig, ApprovalChoice, AttemptTree, CheckpointError, CheckpointManager,
+    CheckStatus, ConsentStatus, ConsentStore, DEFAULT_API_BASE_URL, DoctorCheck, DoctorInput,
+    EngineEvent, GatewayClient,
+    GatewayError, ImageSize, KeyringStore, KeyringWithFallback, LiveQuotaSnapshot, MediaKind,
+    MediaQuotaTracker, MemoryKind, MemoryOrigin, NativeCoreEngine, RateLimitKind, Recipient,
+    RuntimeInput, SecretString, SessionGrants, Storage, StorageError, TokenBudget,
+    ToolExecutionStatus, TransportEnd, TurnBudgets, TurnEvent, TurnId, TurnOptions, UserMode,
+    VerifiedExecutable, VoicePreset, WorkspaceJail, add_memory_entry, canonical_endpoint_origin,
+    clear_folder_memory, coordinate, default_media_root, default_runtimes_dir, delete_memory_entry,
+    detect_ffmpeg, generate_image_for_endpoint, generate_speech_chunks_resumable_for_endpoint,
     get_api_key_for_endpoint, is_hubneuro_default_endpoint, is_valid_runtime_id,
     list_memory_entries, load_manifest_file, load_manifests_from_dir, media_scope_key,
-    normalize_folder_id, resolve_asset_path, run_agent_turn_with_options, run_doctor,
+    normalize_folder_id, resolve_asset_path, resolve_endpoint_with_key, run_doctor,
     scan_safe_project_facts, select_profile, set_memory_pinned, validate_gateway_base_url,
 };
-use hubneuro_skills::SkillRegistry;
+use hubneuro_skills::{Applied, Omitted, SkillRegistry};
 use tokio::sync::mpsc;
 
-#[derive(Debug, Parser)]
+#[derive(Parser)]
 #[command(name = "hub", version, about = "HubNeuro CLI — проверка шлюза, чат и встроенные скиллы")]
 struct Cli {
     /// Ключ доступа (по умолчанию используется сохранённый в настройках).
@@ -38,6 +42,17 @@ struct Cli {
 
     #[command(subcommand)]
     command: Command,
+}
+
+impl std::fmt::Debug for Cli {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Cli")
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("api_base_url", &self.api_base_url)
+            .field("db_path", &self.db_path)
+            .field("command", &self.command)
+            .finish()
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -66,9 +81,29 @@ enum Command {
         /// Автоматически разрешать подтверждаемые действия в этом запуске.
         #[arg(long)]
         yes: bool,
+        /// Явно подключить встроенный навык по идентификатору.
+        #[arg(long)]
+        skill: Option<String>,
+        /// Отключить навык для этого запуска (можно повторять).
+        #[arg(long = "disable-skill")]
+        disable_skill: Vec<String>,
     },
     /// Показать встроенные универсальные скиллы.
     Skills,
+    /// Проверить локальный SKILL.md статическим карантином без включения.
+    SkillAudit {
+        /// Путь к локальному файлу SKILL.md.
+        path: PathBuf,
+    },
+    /// Отозвать сохранённое согласие для внешнего навыка или документа папки.
+    SkillRevoke {
+        /// Папка проекта.
+        #[arg(long)]
+        workspace: PathBuf,
+        /// Ключ источника (`rules.md`, `doc:agents`, `doc:design`, `skill:project:<id>`, `skill:user:<id>`).
+        #[arg(long)]
+        source: String,
+    },
     /// Показать историю сессий или сообщения и точки отката одной сессии.
     History {
         /// Номер сессии для подробного просмотра.
@@ -129,6 +164,12 @@ enum Command {
         /// Путь к файлу BYOK медиа-профилей.
         #[arg(long)]
         media_profiles: Option<PathBuf>,
+        /// Проверить эффективные права доступа к указанной папке (без пробной записи).
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        /// Явно включить безопасную GET-проверку связи с настроенным шлюзом (без POST и ключа).
+        #[arg(long)]
+        network: bool,
     },
     /// Управление манифестами и согласиями внешних движков (P2).
     Runtime {
@@ -137,6 +178,20 @@ enum Command {
         runtimes_dir: Option<PathBuf>,
         #[command(subcommand)]
         action: RuntimeCommand,
+    },
+    /// Оффлайн-проверка эталонных наборов (`harness-v1`, `skills-v1`) без сети и правки файлов.
+    Eval {
+        /// Набор фикстур: `harness-v1` или `skills-v1`.
+        suite: String,
+        /// Оффлайн-режим (включён по умолчанию; сеть запрещена).
+        #[arg(long, default_value_t = true)]
+        offline: bool,
+        /// Формат вывода: `json` или `text`.
+        #[arg(long, default_value = "json")]
+        format: String,
+        /// Запустить только один указанный кейс по ID.
+        #[arg(long)]
+        case: Option<String>,
     },
 }
 
@@ -327,6 +382,8 @@ async fn run(cli: Cli) -> Result<i32, String> {
             session,
             workspace,
             yes,
+            skill,
+            disable_skill,
         } => {
             let options = ChatOptions {
                 prompt: &prompt,
@@ -336,12 +393,19 @@ async fn run(cli: Cli) -> Result<i32, String> {
                 session,
                 workspace: workspace.as_deref(),
                 yes,
+                skill: skill.as_deref(),
+                disable_skill,
             };
             run_chat(api_key, api_base_url, db_path, options)
                 .await
                 .map(|()| 0)
         }
         Command::Skills => run_skills().map(|()| 0),
+        Command::SkillAudit { path } => run_skill_audit(&path).map(|()| 0),
+        Command::SkillRevoke { workspace, source } => {
+            let storage = open_storage(db_path)?;
+            run_skill_revoke(&storage, &workspace, &source).map(|()| 0)
+        }
         Command::History { session, limit } => {
             let storage = open_storage(db_path)?;
             let output = render_history(&storage, session, limit)?;
@@ -382,35 +446,143 @@ async fn run(cli: Cli) -> Result<i32, String> {
             ffmpeg,
             runtimes_dir,
             media_profiles,
-        } => Ok(execute_doctor_command(
+            workspace,
+            network,
+        } => Ok(execute_doctor_command(DoctorCommandArgs {
             json,
             db_path,
-            ffmpeg.as_deref(),
-            runtimes_dir.as_deref(),
-            media_profiles.as_deref(),
-        )),
+            api_base_url,
+            ffmpeg: ffmpeg.as_deref(),
+            runtimes_dir: runtimes_dir.as_deref(),
+            media_profiles: media_profiles.as_deref(),
+            workspace: workspace.as_deref(),
+            network,
+        })
+        .await),
         Command::Runtime {
             runtimes_dir,
             action,
         } => execute_runtime_command(action, runtimes_dir.as_deref(), db_path),
+        Command::Eval {
+            suite,
+            offline,
+            format,
+            case,
+        } => Ok(eval::execute_eval_command(
+            &suite,
+            offline,
+            &format,
+            case.as_deref(),
+        )),
     }
 }
 
-fn execute_doctor_command(
+struct DoctorCommandArgs<'a> {
     json: bool,
-    db_path: Option<&Path>,
-    ffmpeg: Option<&Path>,
-    runtimes_dir: Option<&Path>,
-    media_profiles: Option<&Path>,
-) -> i32 {
-    let report = run_doctor(DoctorInput {
-        config: None,
+    db_path: Option<&'a Path>,
+    api_base_url: Option<&'a str>,
+    ffmpeg: Option<&'a Path>,
+    runtimes_dir: Option<&'a Path>,
+    media_profiles: Option<&'a Path>,
+    workspace: Option<&'a Path>,
+    network: bool,
+}
+
+async fn execute_doctor_command(args: DoctorCommandArgs<'_>) -> i32 {
+    let DoctorCommandArgs {
+        json,
+        db_path,
+        api_base_url,
+        ffmpeg,
+        runtimes_dir,
+        media_profiles,
+        workspace,
+        network,
+    } = args;
+    let mut config_for_report: Option<AppConfig> = None;
+    let mut probe_origin: Option<String> = None;
+    let mut override_error: Option<String> = None;
+    match AppConfig::load() {
+        Ok(mut cfg) => {
+            if let Some(raw) = api_base_url {
+                match validate_gateway_base_url(raw) {
+                    Ok(validated) => {
+                        cfg.api_base_url = validated.clone();
+                        probe_origin = Some(validated);
+                    }
+                    Err(_) => {
+                        override_error =
+                            Some("Адрес API из --api-base-url некорректен.".to_owned());
+                    }
+                }
+            } else {
+                probe_origin = Some(cfg.api_base_url.clone());
+            }
+            config_for_report = Some(cfg);
+        }
+        Err(_) => {
+            if let Some(raw) = api_base_url {
+                match validate_gateway_base_url(raw) {
+                    Ok(validated) => probe_origin = Some(validated),
+                    Err(_) => {
+                        override_error =
+                            Some("Адрес API из --api-base-url некорректен.".to_owned());
+                    }
+                }
+            }
+        }
+    }
+    let mut report = run_doctor(DoctorInput {
+        config: config_for_report.as_ref(),
         db_path,
         runtimes_dir,
         media_profiles_path: media_profiles,
         ffmpeg_override: ffmpeg,
         secret_store: None,
     });
+    if let Some(message_ru) = override_error {
+        report.checks.retain(|check| check.id != "api_config");
+        report.checks.push(DoctorCheck {
+            id: "api_config".to_owned(),
+            status: CheckStatus::Fail,
+            code: "invalid_api_base_url".to_owned(),
+            message_ru,
+            remediation: Some(hubneuro_core::setup_plan::SetupAction::RestoreConfig),
+        });
+    }
+    if let Some(ws) = workspace {
+        report.checks.push(hubneuro_core::doctor::check_workspace_access(
+            ws,
+            &hubneuro_core::doctor::SafeAccessProbe,
+        ));
+    }
+    if network {
+        if let Some(origin) = probe_origin {
+            if let Some(consent) = hubneuro_core::doctor::ProbeConsent::for_origin(&origin) {
+                let plan = hubneuro_core::doctor::ProbePlan {
+                    origin,
+                    route: hubneuro_core::protocol::Api::ChatCompletions,
+                    timeout: std::time::Duration::from_secs(10),
+                };
+                let cancel = hubneuro_core::tools::Cancellation::default();
+                let net_checks =
+                    hubneuro_core::doctor::diagnose_route(&plan, &consent, &cancel).await;
+                report.checks.extend(net_checks);
+            } else {
+                report
+                    .checks
+                    .push(hubneuro_core::doctor::network::invalid_origin_check());
+            }
+        } else if !report
+            .checks
+            .iter()
+            .any(|check| check.id == "api_config" && check.status == CheckStatus::Fail)
+        {
+            report
+                .checks
+                .push(hubneuro_core::doctor::network::invalid_origin_check());
+        }
+    }
     let rendered = if json {
         match report.to_json_pretty() {
             Ok(text) => text,
@@ -604,7 +776,9 @@ fn load_config(api_key: Option<&str>, api_base_url: Option<&str>) -> Result<AppC
             .map_err(|err| format_gateway_error(&err, None))?;
     }
     if let Some(key) = api_key {
-        config = config.with_api_key(key);
+        let normalized = hubneuro_core::normalize_api_key(key)
+            .map_err(|err| format!("Некорректный ключ доступа: {err}"))?;
+        config = config.with_api_key(normalized);
     }
     if api_key.is_none()
         && !config.has_api_key()
@@ -668,6 +842,8 @@ struct ChatOptions<'a> {
     session: Option<i64>,
     workspace: Option<&'a Path>,
     yes: bool,
+    skill: Option<&'a str>,
+    disable_skill: Vec<String>,
 }
 
 struct ChatIo<'a> {
@@ -677,12 +853,6 @@ struct ChatIo<'a> {
     out: &'a mut dyn Write,
     err: &'a mut dyn Write,
     out_broken: bool,
-}
-
-enum EventAction {
-    Continue,
-    Failed(GatewayError),
-    Cancelled,
 }
 
 async fn run_chat(
@@ -716,6 +886,10 @@ async fn run_chat(
         err: &mut err,
         out_broken: false,
     };
+    let mut options = options;
+    for id in &config.disabled_skill_ids {
+        options.disable_skill.push(id.clone());
+    }
     run_chat_with_agent(&client, &storage, bot_hint, &options, &mut io_ctx).await
 }
 
@@ -749,8 +923,14 @@ async fn run_chat_with_agent(
     let profile = select_profile(options.mode, prompt, true, low_budget);
     let mut grants = SessionGrants::new();
 
-    let (events_tx, mut events_rx) = mpsc::channel::<AgentEvent>(64);
+    let (events_tx, mut events_rx) = mpsc::channel::<TurnEvent>(64);
     let is_hubneuro = is_hubneuro_default_endpoint(client.base_url());
+    let turn_id = TurnId(1);
+    let budgets = std::sync::Arc::new(TurnBudgets::from_turn_limit(options.budget.max_turn_tokens()));
+    let attempts = std::sync::Arc::new(std::sync::Mutex::new(AttemptTree::new(
+        tokio::time::Instant::now() + std::time::Duration::from_secs(300),
+    )));
+    let engine = NativeCoreEngine::new();
     let turn = async {
         let ctx = AgentContext {
             client,
@@ -762,6 +942,13 @@ async fn run_chat_with_agent(
             grants: &mut grants,
             cancellation: None,
         };
+        let mut disabled_skill_ids = std::collections::BTreeSet::new();
+        for id in &options.disable_skill {
+            let trimmed = id.trim();
+            if !trimmed.is_empty() {
+                disabled_skill_ids.insert(trimmed.to_owned());
+            }
+        }
         let turn_options = TurnOptions {
             budget: options.budget,
             user_mode: options.mode,
@@ -770,69 +957,98 @@ async fn run_chat_with_agent(
             auto_memory_enabled: true,
             verify_after_edits: true,
             force_write_tools: false,
-            forced_skill_id: None,
+            forced_skill_id: options.skill.map(str::to_owned),
+            disabled_skill_ids,
+            budgets: Some(std::sync::Arc::clone(&budgets)),
+            attempts: Some(std::sync::Arc::clone(&attempts)),
+            root_turn: turn_id.0,
+            diag: None,
         };
-        run_agent_turn_with_options(ctx, prompt, turn_options, events_tx).await
+        let input = RuntimeInput {
+            id: turn_id,
+            ctx,
+            prompt,
+            options: turn_options,
+            budgets,
+            attempts,
+        };
+        coordinate(&engine, input, events_tx).await
     };
     tokio::pin!(turn);
 
-    let mut terminal_error: Option<GatewayError> = None;
-    let mut cancelled = false;
     let mut channel_closed = false;
-    loop {
+    let outcome = loop {
         tokio::select! {
             biased;
-            event = events_rx.recv() => {
-                let Some(event) = event else {
-                    channel_closed = true;
-                    break;
-                };
-                match handle_agent_event(event, session_id, io_ctx)? {
-                    EventAction::Continue => {}
-                    EventAction::Failed(err) => {
-                        terminal_error = Some(err);
-                        break;
+            event = events_rx.recv(), if !channel_closed => {
+                match event {
+                    Some(turn_event) => {
+                        handle_engine_event(turn_event.event, io_ctx)?;
                     }
-                    EventAction::Cancelled => {
-                        cancelled = true;
-                        break;
-                    }
+                    None => channel_closed = true,
                 }
             }
-            result = &mut turn => {
-                match result {
-                    Ok(()) => {}
-                    Err(err) => terminal_error = Some(err),
+            outcome = &mut turn => {
+                while let Ok(turn_event) = events_rx.try_recv() {
+                    handle_engine_event(turn_event.event, io_ctx)?;
                 }
-                while let Ok(event) = events_rx.try_recv() {
-                    match handle_agent_event(event, session_id, io_ctx)? {
-                        EventAction::Continue => {}
-                        EventAction::Failed(err) => {
-                            terminal_error = Some(err);
-                            break;
-                        }
-                        EventAction::Cancelled => {
-                            cancelled = true;
-                            break;
-                        }
-                    }
-                }
-                break;
+                break outcome;
             }
         }
-    }
-    if channel_closed && let Err(err) = turn.as_mut().await {
-        terminal_error = Some(err);
-    }
+    };
 
-    if cancelled {
-        return Ok(());
+    match outcome.exit.transport {
+        TransportEnd::Cancelled => {
+            let _ = writeln!(io_ctx.err, "Запрос отменён.");
+            Ok(())
+        }
+        TransportEnd::Completed => {
+            if let Some((used_tokens, limit_tokens)) = outcome.exit.budget_reached {
+                write_stdout(&mut *io_ctx.out, &mut io_ctx.out_broken, b"\n")?;
+                let _ = writeln!(
+                    io_ctx.err,
+                    "Остановился по бюджету задачи: {used_tokens} / {limit_tokens} токенов. Сессия #{session_id}."
+                );
+            } else {
+                write_stdout(&mut *io_ctx.out, &mut io_ctx.out_broken, b"\n")?;
+                let _ = writeln!(io_ctx.err, "Сессия #{session_id}");
+            }
+            if !outcome.checkpoints.is_empty() {
+                let refs: Vec<String> = outcome
+                    .checkpoints
+                    .iter()
+                    .map(|id| format!("#{id}"))
+                    .collect();
+                let _ = writeln!(
+                    io_ctx.err,
+                    "Точки отката: {}. Откатить шаг: hub undo <номер>.",
+                    refs.join(", ")
+                );
+            }
+            Ok(())
+        }
+        TransportEnd::RemoteFailed => {
+            write_stdout(&mut *io_ctx.out, &mut io_ctx.out_broken, b"\n")?;
+            if let Some(err) = outcome.exit.error {
+                Err(format_gateway_error(&err, bot_hint))
+            } else {
+                Err(outcome
+                    .exit
+                    .message
+                    .unwrap_or_else(|| "Запрос завершился с ошибкой.".to_owned()))
+            }
+        }
+        TransportEnd::PrematureEof
+        | TransportEnd::TimedOut
+        | TransportEnd::SetupFailed
+        | TransportEnd::ProtocolFailed => {
+            write_stdout(&mut *io_ctx.out, &mut io_ctx.out_broken, b"\n")?;
+            Err(outcome
+                .exit
+                .message
+                .unwrap_or_else(|| hubneuro_core::PREMATURE_EOF_MESSAGE_RU.to_owned()))
+        }
     }
-    if let Some(err) = terminal_error {
-        write_stdout(&mut *io_ctx.out, &mut io_ctx.out_broken, b"\n")?;
-        return Err(format_gateway_error(&err, bot_hint));
-    }
-    Ok(())
 }
 
 fn resolve_chat_session(
@@ -886,14 +1102,13 @@ fn session_title(prompt: &str) -> String {
     }
 }
 
-fn handle_agent_event(
-    event: AgentEvent,
-    session_id: i64,
+fn handle_engine_event(
+    event: EngineEvent,
     io_ctx: &mut ChatIo<'_>,
-) -> Result<EventAction, String> {
+) -> Result<(), String> {
     match event {
-        AgentEvent::QuotaHeaders(_) | AgentEvent::ResponseModel(_) => {}
-        AgentEvent::PolicyAdjusted {
+        EngineEvent::QuotaHeaders(_) | EngineEvent::ResponseModel(_) => {}
+        EngineEvent::PolicyAdjusted {
             effective_model,
             message,
             ..
@@ -904,10 +1119,10 @@ fn handle_agent_event(
                 let _ = writeln!(io_ctx.err, "[экономия · {effective_model}] {message}");
             }
         }
-        AgentEvent::TextDelta(text) => {
+        EngineEvent::TextDelta(text) => {
             write_stdout(&mut *io_ctx.out, &mut io_ctx.out_broken, text.as_bytes())?;
         }
-        AgentEvent::ToolCallStarted {
+        EngineEvent::ToolCallStarted {
             step_id,
             tool_name,
             target,
@@ -920,7 +1135,94 @@ fn handle_agent_event(
                 single_line(&target)
             );
         }
-        AgentEvent::ApprovalRequired {
+        EngineEvent::ProcessStarted {
+            step_id,
+            tool_name,
+            ..
+        } => {
+            let _ = writeln!(
+                io_ctx.err,
+                "[шаг {step_id}] Процесс запущен: {}",
+                tool_action_label(&tool_name),
+            );
+        }
+        EngineEvent::ApprovalPrompt {
+            step_id,
+            view,
+            reply,
+            ..
+        } => {
+            let safe_label = sanitize_terminal_text(&hubneuro_core::redact_secrets(&view.safe_label));
+            let safe_preview =
+                sanitize_terminal_text(&hubneuro_core::redact_secrets(view.safe_preview.trim()));
+            let _ = writeln!(io_ctx.err);
+            let _ = writeln!(io_ctx.err, "[шаг {step_id}] Требуется подтверждение: {safe_label}");
+            if !safe_preview.is_empty() {
+                let _ = writeln!(io_ctx.err, "{safe_preview}");
+            }
+            let decision = match view.kind {
+                hubneuro_core::security::ApprovalKind::SystemOnce(_) => {
+                    if io_ctx.auto_yes {
+                        let _ = writeln!(
+                            io_ctx.err,
+                            "Автосогласие (--yes) не применяется к системным командам — действие отклонено."
+                        );
+                        hubneuro_core::security::ApprovalReply::Deny(view.id)
+                    } else if io_ctx.interactive {
+                        let _ = write!(io_ctx.err, "[y] разрешить один раз / [N] отмена: ");
+                        let _ = io_ctx.err.flush();
+                        let mut line = String::new();
+                        match io_ctx.input.read_line(&mut line) {
+                            Ok(0) | Err(_) => hubneuro_core::security::ApprovalReply::Deny(view.id),
+                            Ok(_) => parse_system_once_reply(view.id, &line),
+                        }
+                    } else {
+                        let _ = writeln!(
+                            io_ctx.err,
+                            "Подтверждение недоступно без терминала — системная команда отклонена."
+                        );
+                        hubneuro_core::security::ApprovalReply::Deny(view.id)
+                    }
+                }
+                hubneuro_core::security::ApprovalKind::Workspace => {
+                    if io_ctx.auto_yes {
+                        hubneuro_core::security::ApprovalReply::Once(view.id)
+                    } else if io_ctx.interactive {
+                        let _ = write!(
+                            io_ctx.err,
+                            "[y] разрешить / [s] для сессии / [N] отмена: "
+                        );
+                        let _ = io_ctx.err.flush();
+                        let mut line = String::new();
+                        match io_ctx.input.read_line(&mut line) {
+                            Ok(0) | Err(_) => hubneuro_core::security::ApprovalReply::Deny(view.id),
+                            Ok(_) => parse_bound_approval_reply(view.id, &line),
+                        }
+                    } else {
+                        let _ = writeln!(
+                            io_ctx.err,
+                            "Подтверждение недоступно без терминала — действие отклонено (для авторазрешения используйте --yes)."
+                        );
+                        hubneuro_core::security::ApprovalReply::Deny(view.id)
+                    }
+                }
+                hubneuro_core::security::ApprovalKind::AcpWrite => {
+                    if io_ctx.auto_yes || !io_ctx.interactive {
+                        hubneuro_core::security::ApprovalReply::Deny(view.id)
+                    } else {
+                        let _ = write!(io_ctx.err, "[y] разрешить один раз / [N] отмена: ");
+                        let _ = io_ctx.err.flush();
+                        let mut line = String::new();
+                        match io_ctx.input.read_line(&mut line) {
+                            Ok(0) | Err(_) => hubneuro_core::security::ApprovalReply::Deny(view.id),
+                            Ok(_) => parse_system_once_reply(view.id, &line),
+                        }
+                    }
+                }
+            };
+            let _ = reply.send(decision);
+        }
+        EngineEvent::ApprovalRequired {
             step_id,
             tool_name,
             request,
@@ -928,17 +1230,70 @@ fn handle_agent_event(
             ..
         } => {
             let label = tool_action_label(&tool_name);
+            let safe_target =
+                hubneuro_core::redact_secrets(&sanitize_terminal_text(&single_line(&request.target)));
+            let is_system_snapshot = tool_name == "system_snapshot";
+            let is_system_risk = request.kind == hubneuro_core::ToolKind::Shell && {
+                request
+                    .preview
+                    .contains(hubneuro_core::tools::SYSTEM_IMPACT_WARNING_RU)
+                    || std::env::current_dir()
+                        .ok()
+                        .and_then(|dir| hubneuro_core::WorkspaceJail::new(dir).ok())
+                        .is_some_and(|jail| {
+                            let spec = hubneuro_core::tools::build_shell_command_spec(
+                                &request.target,
+                                &jail,
+                            );
+                            matches!(
+                                hubneuro_core::security::system_impact::classify(&spec, &jail),
+                                hubneuro_core::security::system_impact::Impact::ConfirmOnce(_)
+                                    | hubneuro_core::security::system_impact::Impact::Unclassified
+                                    | hubneuro_core::security::system_impact::Impact::Refuse(_)
+                            )
+                        })
+            };
             let _ = writeln!(io_ctx.err);
             let _ = writeln!(
                 io_ctx.err,
-                "[шаг {step_id}] Требуется подтверждение: {label}: {}",
-                single_line(&request.target)
+                "[шаг {step_id}] Требуется подтверждение: {label}: {safe_target}"
             );
-            let preview = request.preview.trim();
+            let preview = sanitize_terminal_text(&hubneuro_core::redact_secrets(request.preview.trim()));
             if !preview.is_empty() {
                 let _ = writeln!(io_ctx.err, "{preview}");
             }
-            let choice = if io_ctx.auto_yes {
+            let choice = if is_system_risk {
+                let _ = writeln!(
+                    io_ctx.err,
+                    "{}",
+                    hubneuro_core::tools::SYSTEM_IMPACT_WARNING_RU
+                );
+                if io_ctx.auto_yes {
+                    let _ = writeln!(
+                        io_ctx.err,
+                        "Автосогласие (--yes) не применяется к системным или непроверенным командам — действие отклонено."
+                    );
+                    ApprovalChoice::Deny
+                } else if io_ctx.interactive {
+                    let _ = writeln!(
+                        io_ctx.err,
+                        "Системная или непроверенная команда отклонена: сессионное и автоподтверждение запрещены в CLI."
+                    );
+                    ApprovalChoice::Deny
+                } else {
+                    let _ = writeln!(
+                        io_ctx.err,
+                        "Подтверждение недоступно без терминала — системная команда отклонена."
+                    );
+                    ApprovalChoice::Deny
+                }
+            } else if is_system_snapshot && io_ctx.auto_yes {
+                let _ = writeln!(
+                    io_ctx.err,
+                    "Автосогласие (--yes) не применяется к проверке состояния ПК — действие отклонено."
+                );
+                ApprovalChoice::Deny
+            } else if io_ctx.auto_yes {
                 ApprovalChoice::ApproveOnce
             } else if io_ctx.interactive {
                 let _ = write!(
@@ -960,7 +1315,7 @@ fn handle_agent_event(
             };
             let _ = reply.send(choice);
         }
-        AgentEvent::ToolCompleted {
+        EngineEvent::ToolCompleted {
             step_id,
             tool_name,
             status,
@@ -987,7 +1342,7 @@ fn handle_agent_event(
                 );
             }
         }
-        AgentEvent::ToolDenied {
+        EngineEvent::ToolDenied {
             step_id,
             tool_name,
             reason,
@@ -1000,7 +1355,7 @@ fn handle_agent_event(
                 single_line(&reason)
             );
         }
-        AgentEvent::PlanUpdated { entries } => {
+        EngineEvent::PlanUpdated { entries } => {
             if !entries.is_empty() {
                 let _ = writeln!(io_ctx.err, "План:");
                 for entry in entries {
@@ -1013,7 +1368,7 @@ fn handle_agent_event(
                 }
             }
         }
-        AgentEvent::TaskStatusChanged {
+        EngineEvent::TaskStatusChanged {
             phase,
             status,
             summary,
@@ -1033,51 +1388,64 @@ fn handle_agent_event(
                 let _ = writeln!(io_ctx.err, "{}", single_line(&msg));
             }
         }
-        AgentEvent::Usage(_) => {}
-        AgentEvent::BudgetReached {
-            used_tokens,
-            limit_tokens,
-            checkpoint_ids,
+        EngineEvent::WriteUnconfirmed {
+            checkpoint_id,
+            change_set_id,
         } => {
-            write_stdout(&mut *io_ctx.out, &mut io_ctx.out_broken, b"\n")?;
             let _ = writeln!(
                 io_ctx.err,
-                "Остановился по бюджету задачи: {used_tokens} / {limit_tokens} токенов. Сессия #{session_id}."
+                "Запись файла могла выполниться, но контрольная точка отката не подтверждена (checkpoint #{checkpoint_id}). Проверьте файл вручную; авто-откат и повторные записи заблокированы. (change_set: {change_set_id})"
             );
-            if !checkpoint_ids.is_empty() {
-                let refs: Vec<String> = checkpoint_ids
-                    .iter()
-                    .map(|id| format!("#{id}"))
-                    .collect();
-                let _ = writeln!(
-                    io_ctx.err,
-                    "Точки отката: {}. Откатить шаг: hub undo <номер>.",
-                    refs.join(", ")
-                );
-            }
         }
-        AgentEvent::Done { checkpoint_ids, .. } => {
-            write_stdout(&mut *io_ctx.out, &mut io_ctx.out_broken, b"\n")?;
-            let _ = writeln!(io_ctx.err, "Сессия #{session_id}");
-            if !checkpoint_ids.is_empty() {
-                let refs: Vec<String> = checkpoint_ids
-                    .iter()
-                    .map(|id| format!("#{id}"))
-                    .collect();
-                let _ = writeln!(
-                    io_ctx.err,
-                    "Точки отката: {}. Откатить шаг: hub undo <номер>.",
-                    refs.join(", ")
-                );
-            }
+        EngineEvent::SkillsApplied {
+            items,
+            skipped,
+            total_chars,
+        } => {
+            write_skills_applied_summary(io_ctx.err, &items, &skipped, total_chars);
         }
-        AgentEvent::Error(err) => return Ok(EventAction::Failed(err)),
-        AgentEvent::Cancelled => {
-            let _ = writeln!(io_ctx.err, "Запрос отменён.");
-            return Ok(EventAction::Cancelled);
+        EngineEvent::Waiting { elapsed_secs, .. } => {
+            let _ = writeln!(
+                io_ctx.err,
+                "Ответ задерживается ({elapsed_secs} с). Можно остановить."
+            );
         }
+        EngineEvent::ProgressResumed { .. } => {}
+        EngineEvent::Usage(_) | EngineEvent::UsageReceipt(_) => {}
     }
-    Ok(EventAction::Continue)
+    Ok(())
+}
+
+fn write_skills_applied_summary(
+    err: &mut dyn Write,
+    items: &[Applied],
+    skipped: &[Omitted],
+    total_chars: usize,
+) {
+    if items.is_empty() && skipped.is_empty() {
+        return;
+    }
+    let applied_ids: Vec<&str> = items.iter().map(|i| i.key.id.as_str()).collect();
+    let skipped_codes: Vec<String> = skipped
+        .iter()
+        .map(|s| format!("{}:{}", s.id, s.reason.code()))
+        .collect();
+    if !applied_ids.is_empty() && !skipped_codes.is_empty() {
+        let _ = writeln!(
+            err,
+            "[навыки] включены: {} ({total_chars} симв.); пропущены: {}",
+            applied_ids.join(", "),
+            skipped_codes.join(", ")
+        );
+    } else if !applied_ids.is_empty() {
+        let _ = writeln!(
+            err,
+            "[навыки] включены: {} ({total_chars} симв.)",
+            applied_ids.join(", ")
+        );
+    } else {
+        let _ = writeln!(err, "[навыки] пропущены: {}", skipped_codes.join(", "));
+    }
 }
 
 fn tool_action_label(tool_name: &str) -> &'static str {
@@ -1090,6 +1458,7 @@ fn tool_action_label(tool_name: &str) -> &'static str {
         "list_dir" => "Список файлов",
         "project_map" => "Обзор структуры",
         "search_text" => "Поиск по тексту",
+        "system_snapshot" => "Проверка состояния ПК",
         "web_fetch" => "Загрузка страницы",
         "delete_file" => "Удаление файла",
         _ => "Инструмент",
@@ -1101,6 +1470,27 @@ fn parse_approval_choice(input: &str) -> ApprovalChoice {
         "y" | "yes" | "д" | "да" => ApprovalChoice::ApproveOnce,
         "s" | "session" | "с" => ApprovalChoice::ApproveForSession,
         _ => ApprovalChoice::Deny,
+    }
+}
+
+fn parse_bound_approval_reply(
+    id: hubneuro_core::security::ApprovalId,
+    input: &str,
+) -> hubneuro_core::security::ApprovalReply {
+    match input.trim().to_lowercase().as_str() {
+        "y" | "yes" | "д" | "да" => hubneuro_core::security::ApprovalReply::Once(id),
+        "s" | "session" | "с" => hubneuro_core::security::ApprovalReply::Session(id),
+        _ => hubneuro_core::security::ApprovalReply::Deny(id),
+    }
+}
+
+fn parse_system_once_reply(
+    id: hubneuro_core::security::ApprovalId,
+    input: &str,
+) -> hubneuro_core::security::ApprovalReply {
+    match input.trim().to_lowercase().as_str() {
+        "y" | "yes" | "д" | "да" => hubneuro_core::security::ApprovalReply::Once(id),
+        _ => hubneuro_core::security::ApprovalReply::Deny(id),
     }
 }
 
@@ -1145,6 +1535,89 @@ fn run_skills() -> Result<(), String> {
         write_stdout(&mut handle, &mut broken, line.as_bytes())?;
     }
     Ok(())
+}
+
+fn run_skill_audit(path: &Path) -> Result<(), String> {
+    let bytes = hubneuro_core::read_file_bounded_no_symlink(
+        path,
+        hubneuro_core::MAX_EXTERNAL_SKILL_BYTES,
+    )
+    .map_err(|err| err.to_string())?;
+    let screened = hubneuro_skills::screen_import(
+        &bytes,
+        None,
+        hubneuro_skills::SourceKind::ProjectSkill,
+    );
+    let redacted_view = hubneuro_skills::audit::is_sensitive_or_invalid_screened(&screened);
+    let id_label = if redacted_view {
+        "(скрыто: чувствительное содержимое)"
+    } else {
+        screened
+            .id
+            .as_ref()
+            .map(hubneuro_skills::ValidSkillId::as_str)
+            .unwrap_or("(нет)")
+    };
+    let title_label = if redacted_view {
+        "(скрыто: чувствительное содержимое)"
+    } else {
+        screened.title.as_deref().unwrap_or("(нет)")
+    };
+    let mut out = format!(
+        "ID: {id_label}\nНазвание: {title_label}\nСтатус: {:?}\nДоверие: {:?}\nРазмер: {} Б\nОценка токенов: {}\nSHA-256: {}\n",
+        screened.report.state,
+        screened.report.trust,
+        screened.report.bytes,
+        screened.report.est_tokens,
+        screened.report.sha256,
+    );
+    if screened.report.findings.is_empty() {
+        out.push_str("Замечания: нет");
+    } else {
+        out.push_str("Замечания:\n");
+        for f in &screened.report.findings {
+            let excerpt = if redacted_view {
+                "[скрыто]"
+            } else {
+                f.safe_excerpt.as_str()
+            };
+            out.push_str(&format!(
+                "- [{:?}] {} @ {}: {}\n",
+                f.severity, f.rule, f.offset, excerpt
+            ));
+        }
+    }
+    print_stdout_line(out.trim_end())
+}
+
+fn run_skill_revoke(storage: &Storage, workspace: &Path, source: &str) -> Result<(), String> {
+    let folder_id = normalize_folder_id(workspace);
+    let revoked = storage
+        .revoke_source(&folder_id, source.trim())
+        .map_err(storage_error)?;
+    if revoked {
+        print_stdout_line(&format!("Доступ отозван для `{source}`."))
+    } else {
+        print_stdout_line(&format!("Уже отключено (`{source}`)."))
+    }
+}
+
+fn sanitize_terminal_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        let code = ch as u32;
+        if (ch.is_control() && ch != '\n')
+            || matches!(
+                code,
+                0x202a..=0x202e | 0x2066..=0x2069 | 0x200b..=0x200f | 0xfeff
+            )
+        {
+            out.push_str(&format!("\\u{{{:04X}}}", code));
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 fn open_storage(db_path: Option<&Path>) -> Result<Storage, String> {
@@ -1730,12 +2203,36 @@ fn render_media_export(
     project_id: i64,
     out_dir: &Path,
 ) -> Result<String, String> {
-    let report = export_storyboard_bundle(storage, media_root, project_id, out_dir)
-        .map_err(|err| err.user_message_ru())?;
-    let mut out = format!(
-        "Комплект ролика #{project_id} экспортирован в {}\n",
-        report.export_dir.display()
-    );
+    render_media_export_checked(storage, media_root, project_id, out_dir, false)
+}
+
+fn render_media_export_checked(
+    storage: &Storage,
+    media_root: &Path,
+    project_id: i64,
+    out_dir: &Path,
+    allow_incomplete: bool,
+) -> Result<String, String> {
+    let report = hubneuro_core::media::export_storyboard_bundle_checked(
+        storage,
+        media_root,
+        project_id,
+        out_dir,
+        allow_incomplete,
+    )
+    .map_err(|err| err.user_message_ru())?;
+    let mut out = if report.is_draft {
+        format!(
+            "Черновой комплект ролика #{project_id} экспортирован в {} (пропусков: {})\n",
+            report.export_dir.display(),
+            report.missing_items.len()
+        )
+    } else {
+        format!(
+            "Комплект ролика #{project_id} экспортирован в {}\n",
+            report.export_dir.display()
+        )
+    };
     out.push_str(&format!(
         "Сцен: {} · Файлов: {} · Аудио: {} · Субтитры: {}",
         report.scene_count,
@@ -1764,15 +2261,23 @@ async fn run_media_command(
                 .parse()
                 .map_err(|err: hubneuro_core::MediaError| err.user_message_ru())?;
             let config = load_config(api_key, api_base_url)?;
-            let media_cfg = MediaClientConfig::from_app_config(&config);
-            let scope = media_cfg.scope_key();
+            let os_store = KeyringStore::default();
+            let resolved = resolve_endpoint_with_key(
+                &Recipient::AppDefault,
+                MediaKind::Image,
+                &config,
+                &[],
+                &os_store,
+                false,
+            )
+            .map_err(|err| err.user_message_ru())?;
             let storage = open_storage(db_path)?;
             let media_root = resolve_media_root(db_path)?;
-            let asset = generate_image(
-                &media_cfg,
+            let asset = generate_image_for_endpoint(
+                &resolved,
                 &storage,
                 &media_root,
-                &scope,
+                None,
                 &prompt,
                 parsed_size,
                 now_unix_secs(),
@@ -1798,15 +2303,22 @@ async fn run_media_command(
                 .parse()
                 .map_err(|err: hubneuro_core::MediaError| err.user_message_ru())?;
             let config = load_config(api_key, api_base_url)?;
-            let media_cfg = MediaClientConfig::from_app_config(&config);
-            let scope = media_cfg.scope_key();
+            let os_store = KeyringStore::default();
+            let resolved = resolve_endpoint_with_key(
+                &Recipient::AppDefault,
+                MediaKind::Speech,
+                &config,
+                &[],
+                &os_store,
+                false,
+            )
+            .map_err(|err| err.user_message_ru())?;
             let storage = open_storage(db_path)?;
             let media_root = resolve_media_root(db_path)?;
-            let assets = generate_speech_chunks_resumable(
-                &media_cfg,
+            let assets = generate_speech_chunks_resumable_for_endpoint(
+                &resolved,
                 &storage,
                 &media_root,
-                &scope,
                 &text,
                 parsed_voice,
                 None,
@@ -1869,11 +2381,22 @@ fn format_gateway_error(err: &GatewayError, bot_url: Option<&str>) -> String {
             Some("model_not_allowed") => format!(
                 "Этому ключу не разрешена выбранная модель (403). Ответ шлюза: {message}"
             ),
+            Some("gateway_queue_full" | "gateway_concurrency_limit") => {
+                "Очередь шлюза временно переполнена (403). Повторите запрос чуть позже.".to_owned()
+            }
             _ => format!("Доступ запрещён (403). Ответ шлюза: {message}"),
         },
         GatewayError::TierRequired(message) => format!(
             "Недостаточный уровень доступа для выбранной модели или режима. Ответ шлюза: {message}"
         ),
+        GatewayError::MultiIp { .. } => {
+            "Доступ ограничен из-за подключений с разных адресов. Проверьте, где используется ключ."
+                .to_owned()
+        }
+        GatewayError::ConnectionReset => {
+            "Соединение прервано. Ответ или списание не подтверждены.".to_owned()
+        }
+        GatewayError::Preflight(err) => err.user_message_ru(),
         GatewayError::RateLimited {
             retry_after_secs,
             code,
@@ -1896,8 +2419,15 @@ fn format_gateway_error(err: &GatewayError, bot_url: Option<&str>) -> String {
                 }
                 RateLimitKind::Unknown => "Превышен лимит запросов.",
             };
-            format!("{prefix}{wait} Ответ шлюза: {message}")
+            if message.starts_with("Автоповтор приостановлен:") && retry_after_secs.is_some() {
+                format!("{prefix}{wait}")
+            } else {
+                format!("{prefix}{wait} Ответ шлюза: {message}")
+            }
         }
+        GatewayError::Upstream(code, message) if message == "html_instead_of_api" => format!(
+            "Сервер вернул веб-страницу вместо ответа API (код {code}). Проверьте VPN, прокси или запустите `hub doctor --network`."
+        ),
         GatewayError::Upstream(code, message) if *code >= 500 => format!(
             "Сервис временно недоступен (код {code}). Повторите попытку чуть позже. Ответ шлюза: {message}"
         ),
@@ -1985,6 +2515,12 @@ mod tests {
             "--workspace",
             "work",
             "--yes",
+            "--skill",
+            "sql-databases",
+            "--disable-skill",
+            "web-landing",
+            "--disable-skill",
+            "media-creator",
         ])
         .unwrap();
         match cli.command {
@@ -1993,12 +2529,16 @@ mod tests {
                 session,
                 workspace,
                 yes,
+                skill,
+                disable_skill,
                 ..
             } => {
                 assert_eq!(prompt, "сделай отчёт");
                 assert_eq!(session, Some(12));
                 assert_eq!(workspace.as_deref(), Some(Path::new("work")));
                 assert!(yes);
+                assert_eq!(skill.as_deref(), Some("sql-databases"));
+                assert_eq!(disable_skill, vec!["web-landing", "media-creator"]);
             }
             other => panic!("unexpected command: {other:?}"),
         }
@@ -2105,6 +2645,36 @@ mod tests {
         let unavailable =
             format_gateway_error(&GatewayError::Upstream(503, "down".into()), Some(bot));
         assert!(unavailable.contains("503"));
+
+        let html_page = format_gateway_error(
+            &GatewayError::Upstream(503, "html_instead_of_api".into()),
+            Some(bot),
+        );
+        assert!(html_page.contains("веб-страницу"));
+        assert!(!html_page.contains("html_instead_of_api"));
+
+        let queue_full = format_gateway_error(
+            &GatewayError::Forbidden {
+                code: Some("gateway_queue_full".into()),
+                message: "gateway_queue_full".into(),
+                quota_headers: None,
+            },
+            Some(bot),
+        );
+        assert!(queue_full.contains("Очередь"));
+        assert!(!queue_full.contains("gateway_queue_full"));
+
+        let paused_rpm = format_gateway_error(
+            &GatewayError::RateLimited {
+                retry_after_secs: Some(45),
+                code: Some("rpm".into()),
+                message: "Автоповтор приостановлен: сервер просит подождать минимум 45 с.".into(),
+                quota_headers: None,
+            },
+            Some(bot),
+        );
+        assert!(paused_rpm.contains("45 с."));
+        assert!(!paused_rpm.contains("Ответ шлюза:"));
 
         let network =
             format_gateway_error(&GatewayError::Network("timeout".into()), Some(bot));
@@ -2456,7 +3026,7 @@ mod tests {
 
     fn sse_content(text: &str) -> String {
         format!(
-            "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{}\"}}}}]}}\n\ndata: [DONE]\n\n",
+            "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{}\"}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n",
             json_escape(text)
         )
     }
@@ -2489,6 +3059,8 @@ mod tests {
             session,
             workspace: Some(&workspace),
             yes,
+            skill: None,
+            disable_skill: Vec::new(),
         };
         let mut out: Vec<u8> = Vec::new();
         let mut err: Vec<u8> = Vec::new();
@@ -2922,9 +3494,20 @@ mod tests {
             .unwrap();
 
         let export_dir = temp.path().join("экспорт комплекта");
-        let export_out =
-            render_media_export(&storage, &media_root, bundle.project.id, &export_dir).unwrap();
-        assert!(export_out.contains("экспортирован"), "{export_out}");
+        let missing_err =
+            render_media_export(&storage, &media_root, bundle.project.id, &export_dir)
+                .expect_err("incomplete bundle must be rejected for final export");
+        assert!(missing_err.contains("озвучка не создана"), "{missing_err}");
+
+        let export_out = render_media_export_checked(
+            &storage,
+            &media_root,
+            bundle.project.id,
+            &export_dir,
+            true,
+        )
+        .unwrap();
+        assert!(export_out.contains("Черновой комплект"), "{export_out}");
         assert!(export_dir.join("01_scene.png").is_file());
         assert!(export_dir.join("subtitles.srt").is_file());
         assert!(export_dir.join("timeline.json").is_file());
@@ -3077,13 +3660,33 @@ mod tests {
         };
         hubneuro_core::save_manifest_to_dir(&rt_dir, &manifest).unwrap();
 
+        struct EmptySecretStore;
+        impl hubneuro_core::SecretStore for EmptySecretStore {
+            fn get(
+                &self,
+                _account: &str,
+            ) -> Result<Option<hubneuro_core::SecretString>, hubneuro_core::SecretError> {
+                Ok(None)
+            }
+            fn set(
+                &self,
+                _account: &str,
+                _secret: &hubneuro_core::SecretString,
+            ) -> Result<(), hubneuro_core::SecretError> {
+                Ok(())
+            }
+            fn delete(&self, _account: &str) -> Result<(), hubneuro_core::SecretError> {
+                Ok(())
+            }
+        }
+        let empty_store = EmptySecretStore;
         let report = run_doctor(DoctorInput {
             config: Some(&AppConfig::default()),
             db_path: Some(&db_path),
             runtimes_dir: Some(&rt_dir),
             media_profiles_path: Some(&temp.path().join("media_profiles.json")),
             ffmpeg_override: Some(Path::new("/nonexistent/ffmpeg")),
-            secret_store: None,
+            secret_store: Some(&empty_store),
         });
         let json = report.to_json_pretty().unwrap();
         assert!(json.contains("\"schema_version\": 1"), "{json}");

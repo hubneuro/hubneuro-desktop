@@ -1,11 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
-  <!-- Signs only first-party HubNeuro Desktop Windows x64 binaries. -->
+  <!-- Signs only the first-party HubNeuro Desktop GUI executable at ZIP root. -->
+  <!-- Bind explicitly to the dedicated portable signing policy/configuration during SignPath onboarding. -->
   <zip-file>
-    <pe-file path="hubneuro-app.exe">
-      <authenticode-sign/>
-    </pe-file>
-    <pe-file path="hub.exe">
+    <pe-file path="HubNeuro.exe">
       <authenticode-sign/>
     </pe-file>
   </zip-file>

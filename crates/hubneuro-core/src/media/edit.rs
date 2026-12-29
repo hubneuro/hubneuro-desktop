@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::security::WorkspaceJail;
 use crate::tools::Cancellation;
 
-use super::ffmpeg::{DEFAULT_RENDER_TIMEOUT_SECS, run_ffmpeg_with_cancel};
+use super::ffmpeg::{DEFAULT_RENDER_TIMEOUT_SECS, publish_file_safely, run_ffmpeg_with_cancel};
 use super::types::{AspectRatio, MediaError};
 
 static EDIT_STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -293,15 +293,7 @@ pub async fn run_edit_command(
     }
 
     let part = prepared.staging_dir.join(&prepared.output_part_file);
-    if let Some(parent) = prepared.output_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-    if fs::rename(&part, &prepared.output_path).is_err() {
-        fs::copy(&part, &prepared.output_path)?;
-        let _ = fs::remove_file(&part);
-    }
+    publish_file_safely(&part, &prepared.output_path)?;
     let _ = fs::remove_dir_all(&prepared.staging_dir);
     Ok(prepared.output_path.clone())
 }

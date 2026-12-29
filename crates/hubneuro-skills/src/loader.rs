@@ -1,18 +1,34 @@
 //! Строгий загрузчик пользовательских и проектных скиллов с проверкой
 //! размера, схемы frontmatter, секретов, путей и SHA-256 согласий.
 
+use crate::audit::{AuditReport, AuditState, SourceKind, audit_source};
+use crate::resolver::{Candidate, Scope, SkillKey, is_reserved_builtin_id, validate_builtin_bundle};
+use crate::source_reader::{
+    OsSourceReader, ReadFault, SourceDirEntry, SourceEntryKind, SourceReader, SourceRel,
+    SourceRoot,
+};
 use crate::{Skill, SkillMode, SkillRegistry, bundled_raw_files, unquote};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
-use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::ffi::{OsStr, OsString};
+use std::fmt;
+use std::fs;
+use std::path::Path;
+use std::sync::OnceLock;
+
+static BUNDLED_LOADED: OnceLock<Result<Vec<LoadedSkill>, SkillLoadError>> = OnceLock::new();
 
 /// Максимально допустимый размер одного внешнего файла `SKILL.md` (32 КиБ).
 pub const MAX_EXTERNAL_SKILL_BYTES: usize = 32 * 1024;
 
 /// Максимальное число внешних скиллов на каталог (и на общий набор внешнего каталога).
 pub const MAX_EXTERNAL_SKILLS: usize = 64;
+
+/// Максимальное число записей каталога, посещённых при обходе директории скиллов.
+pub const MAX_VISITED_ENTRIES: usize = 512;
+
+/// Максимальная суммарная длина имён записей каталога, посещённых при обходе.
+pub const MAX_VISITED_NAME_BYTES: usize = 64 * 1024;
 
 const ALLOWED_FRONTMATTER_KEYS: &[&str] = &[
     "id",
@@ -27,6 +43,118 @@ const ALLOWED_FRONTMATTER_KEYS: &[&str] = &[
 
 const MAX_SKILL_ID_LEN: usize = 64;
 const MAX_DIR_DEPTH: usize = 2;
+
+/// Провалидированный ASCII-идентификатор внешнего скилла.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
+#[serde(transparent)]
+pub struct ValidSkillId(String);
+
+impl ValidSkillId {
+    /// Возвращает строковое представление безопасного идентификатора.
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl std::fmt::Display for ValidSkillId {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// Причина отклонения внешнего идентификатора скилла.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum IdError {
+    #[error("skill id is empty")]
+    Empty,
+
+    #[error("skill id is too long: {len} bytes (max {max})")]
+    TooLong { len: usize, max: usize },
+
+    #[error("skill id contains invalid character `{ch}`")]
+    InvalidChar { ch: char },
+
+    #[error("skill id `{id}` is a reserved Windows device name")]
+    ReservedWindows { id: String },
+
+    #[error("skill id `{id}` is a reserved builtin id")]
+    ReservedBuiltin { id: String },
+}
+
+/// Строго разбирает внешний идентификатор скилла.
+///
+/// После `trim` допускается только один компонент ASCII `[a-z0-9_-]` длиной
+/// 1..=64 байт. Точки, разделители путей, uppercase, имена устройств Windows
+/// и все 15 встроенных ID запрещены.
+pub fn parse_external_id(raw: &str) -> Result<ValidSkillId, IdError> {
+    parse_skill_id(raw, false)
+}
+
+fn parse_skill_id(
+    raw: &str,
+    allow_reserved_builtin: bool,
+) -> Result<ValidSkillId, IdError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(IdError::Empty);
+    }
+    if trimmed.len() > MAX_SKILL_ID_LEN {
+        return Err(IdError::TooLong {
+            len: trimmed.len(),
+            max: MAX_SKILL_ID_LEN,
+        });
+    }
+
+    let lowered = trimmed.to_ascii_lowercase();
+    let stem = lowered.split('.').next().unwrap_or("");
+    if is_windows_reserved_name(stem) {
+        return Err(IdError::ReservedWindows {
+            id: trimmed.to_string(),
+        });
+    }
+    if !allow_reserved_builtin && is_reserved_builtin_id(&lowered) {
+        return Err(IdError::ReservedBuiltin {
+            id: trimmed.to_string(),
+        });
+    }
+
+    if let Some(ch) = trimmed
+        .chars()
+        .find(|ch| !matches!(ch, 'a'..='z' | '0'..='9' | '_' | '-'))
+    {
+        return Err(IdError::InvalidChar { ch });
+    }
+
+    Ok(ValidSkillId(trimmed.to_string()))
+}
+
+fn is_windows_reserved_name(stem: &str) -> bool {
+    matches!(
+        stem,
+        "con"
+            | "prn"
+            | "aux"
+            | "nul"
+            | "com1"
+            | "com2"
+            | "com3"
+            | "com4"
+            | "com5"
+            | "com6"
+            | "com7"
+            | "com8"
+            | "com9"
+            | "lpt1"
+            | "lpt2"
+            | "lpt3"
+            | "lpt4"
+            | "lpt5"
+            | "lpt6"
+            | "lpt7"
+            | "lpt8"
+            | "lpt9"
+    )
+}
 
 /// Источник происхождения скилла.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
@@ -47,7 +175,7 @@ pub struct LoadedSkill {
 }
 
 /// Изолированная ошибка загрузки одного внешнего файла скилла.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SkillLoadError {
     #[error("skill `{path}` is too large ({bytes} bytes, max {max_bytes})")]
     FileTooLarge {
@@ -81,6 +209,77 @@ pub enum SkillLoadError {
     IoError { path: String, reason: String },
 }
 
+fn debug_path(value: &str, sensitive: bool) -> &str {
+    if sensitive { "[redacted]" } else { value }
+}
+
+impl fmt::Debug for SkillLoadError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let sensitive = matches!(
+            self,
+            Self::SecretRejected { .. }
+                | Self::FileTooLarge { .. }
+                | Self::InvalidUtf8 { .. }
+                | Self::InvalidId { .. }
+        );
+        let redacted = "[redacted]";
+        match self {
+            Self::FileTooLarge {
+                path: value,
+                bytes,
+                max_bytes,
+            } => formatter
+                .debug_struct("FileTooLarge")
+                .field("path", &debug_path(value, sensitive))
+                .field("bytes", bytes)
+                .field("max_bytes", max_bytes)
+                .finish(),
+            Self::InvalidUtf8 { path: value } => formatter
+                .debug_struct("InvalidUtf8")
+                .field("path", &debug_path(value, sensitive))
+                .finish(),
+            Self::InvalidId { path: value, id } => formatter
+                .debug_struct("InvalidId")
+                .field("path", &debug_path(value, sensitive))
+                .field("id", &if sensitive { redacted } else { id.as_str() })
+                .finish(),
+            Self::SecretRejected { path: value, reason } => formatter
+                .debug_struct("SecretRejected")
+                .field("path", &debug_path(value, sensitive))
+                .field("reason", &if sensitive { redacted } else { reason.as_str() })
+                .finish(),
+            Self::DuplicateKey { path: value, key } => formatter
+                .debug_struct("DuplicateKey")
+                .field("path", &debug_path(value, sensitive))
+                .field("key", key)
+                .finish(),
+            Self::UnknownField {
+                path: value,
+                field,
+            } => formatter
+                .debug_struct("UnknownField")
+                .field("path", &debug_path(value, sensitive))
+                .field("field", field)
+                .finish(),
+            Self::InvalidPath { path: value, reason } => formatter
+                .debug_struct("InvalidPath")
+                .field("path", &debug_path(value, sensitive))
+                .field("reason", reason)
+                .finish(),
+            Self::ParseError { path: value, reason } => formatter
+                .debug_struct("ParseError")
+                .field("path", &debug_path(value, sensitive))
+                .field("reason", reason)
+                .finish(),
+            Self::IoError { path: value, reason } => formatter
+                .debug_struct("IoError")
+                .field("path", &debug_path(value, sensitive))
+                .field("reason", reason)
+                .finish(),
+        }
+    }
+}
+
 /// Итог безопасной загрузки встроенных, пользовательских и проектных скиллов.
 #[derive(Debug, Clone, Default)]
 pub struct SkillCatalog {
@@ -90,6 +289,8 @@ pub struct SkillCatalog {
     pub rejected: Vec<(String, SkillLoadError)>,
     /// Проектные скиллы, прошедшие проверку, но ожидающие согласия `(skill_id, content_sha256)`.
     pub pending_project_consent: Vec<(String, String)>,
+    /// Внешние скиллы, помещённые в карантин (`NeedsReview`) статическим аудитором.
+    pub quarantined: Vec<(String, String, AuditReport)>,
 }
 
 impl SkillCatalog {
@@ -98,6 +299,8 @@ impl SkillCatalog {
     /// Проектные скиллы активируются только при точном совпадении `(skill_id, content_sha256)`
     /// в `approved_project_hashes`; новые или изменённые файлы попадают в
     /// `pending_project_consent` и не включаются в `project`.
+    /// Файлы со статусом `AuditState::NeedsReview` попадают в `quarantined` и
+    /// никогда не включаются автоматически.
     pub fn load(
         user_dir: Option<&Path>,
         project_dir: Option<&Path>,
@@ -113,16 +316,19 @@ impl SkillCatalog {
         let mut external_count = 0usize;
 
         if let Some(dir) = user_dir {
-            let (loaded, rejected) =
-                load_skills_from_dir(dir, SkillSource::User, MAX_EXTERNAL_SKILLS);
+            let (loaded, quarantined, rejected) =
+                load_skills_from_dir_audited(dir, SkillSource::User, MAX_EXTERNAL_SKILLS);
             external_count = external_count.saturating_add(loaded.len());
             catalog.user = loaded;
+            catalog.quarantined.extend(quarantined);
             catalog.rejected.extend(rejected);
         }
 
         if let Some(dir) = project_dir {
             let remaining = MAX_EXTERNAL_SKILLS.saturating_sub(external_count);
-            let (loaded, rejected) = load_skills_from_dir(dir, SkillSource::Project, remaining);
+            let (loaded, quarantined, rejected) =
+                load_skills_from_dir_audited(dir, SkillSource::Project, remaining);
+            catalog.quarantined.extend(quarantined);
             catalog.rejected.extend(rejected);
 
             for item in loaded {
@@ -143,17 +349,65 @@ impl SkillCatalog {
         catalog
     }
 
-    /// Возвращает активные скиллы (при совпадении `id`: Project > User > Builtin).
+    /// Возвращает кандидаты для единого резолвера без раскрытия путей ФС.
+    pub fn candidates(&self, project_scope_id: &str) -> Vec<Candidate<'_>> {
+        let mut out = Vec::with_capacity(
+            self.builtins.len() + self.user.len() + self.project.len(),
+        );
+        for item in &self.builtins {
+            out.push(Candidate {
+                key: SkillKey {
+                    source: SkillSource::Builtin,
+                    scope: Scope::Bundle,
+                    id: item.skill.id.clone(),
+                    sha256: item.content_sha256.clone(),
+                },
+                skill: &item.skill,
+                approved: true,
+            });
+        }
+        for item in &self.user {
+            out.push(Candidate {
+                key: SkillKey {
+                    source: SkillSource::User,
+                    scope: Scope::User,
+                    id: item.skill.id.clone(),
+                    sha256: item.content_sha256.clone(),
+                },
+                skill: &item.skill,
+                approved: true,
+            });
+        }
+        for item in &self.project {
+            out.push(Candidate {
+                key: SkillKey {
+                    source: SkillSource::Project,
+                    scope: Scope::Folder(project_scope_id.to_owned()),
+                    id: item.skill.id.clone(),
+                    sha256: item.content_sha256.clone(),
+                },
+                skill: &item.skill,
+                approved: true,
+            });
+        }
+        out
+    }
+
+    /// Возвращает активные скиллы (внешние не могут перезаписывать 15 встроенных ID).
     pub fn active_skills(&self) -> Vec<&LoadedSkill> {
         let mut by_id: BTreeMap<&str, &LoadedSkill> = BTreeMap::new();
         for item in &self.builtins {
             by_id.insert(item.skill.id.as_str(), item);
         }
         for item in &self.user {
-            by_id.insert(item.skill.id.as_str(), item);
+            if !is_reserved_builtin_id(&item.skill.id) {
+                by_id.insert(item.skill.id.as_str(), item);
+            }
         }
         for item in &self.project {
-            by_id.insert(item.skill.id.as_str(), item);
+            if !is_reserved_builtin_id(&item.skill.id) {
+                by_id.insert(item.skill.id.as_str(), item);
+            }
         }
         by_id.into_values().collect()
     }
@@ -175,11 +429,31 @@ pub fn load_skills_from_dir(
     source: SkillSource,
     max_skills: usize,
 ) -> (Vec<LoadedSkill>, Vec<(String, SkillLoadError)>) {
+    let (loaded, _quarantined, rejected) = load_skills_from_dir_audited(dir, source, max_skills);
+    (loaded, rejected)
+}
+
+/// Результат пакетной загрузки внешних скиллов с учётом карантинного аудита.
+pub type AuditedSkillDirLoad = (
+    Vec<LoadedSkill>,
+    Vec<(String, String, AuditReport)>,
+    Vec<(String, SkillLoadError)>,
+);
+
+type ParsedExternalSkill = (String, Result<(LoadedSkill, AuditReport), SkillLoadError>);
+
+/// Загружает `SKILL.md` с полным статическим карантинным аудитом через [`audit_source`].
+pub fn load_skills_from_dir_audited(
+    dir: &Path,
+    source: SkillSource,
+    max_skills: usize,
+) -> AuditedSkillDirLoad {
     let mut loaded = Vec::new();
+    let mut quarantined = Vec::new();
     let mut rejected = Vec::new();
 
     if !dir.exists() {
-        return (loaded, rejected);
+        return (loaded, quarantined, rejected);
     }
 
     let root_label = display_path(dir);
@@ -193,7 +467,7 @@ pub fn load_skills_from_dir(
                     reason: err.to_string(),
                 },
             ));
-            return (loaded, rejected);
+            return (loaded, quarantined, rejected);
         }
     };
 
@@ -205,28 +479,82 @@ pub fn load_skills_from_dir(
                 reason: "skills root is not a directory".to_string(),
             },
         ));
-        return (loaded, rejected);
+        return (loaded, quarantined, rejected);
     }
 
-    let mut candidates = Vec::new();
-    let mut visited_dirs = BTreeSet::new();
-    collect_external_skill_paths(
-        &canonical_root,
-        &canonical_root,
-        0,
-        &mut visited_dirs,
-        &mut candidates,
-        &mut rejected,
-    );
-    candidates.sort();
+    let reader = OsSourceReader::new();
+    let root = match reader.pin_root(&canonical_root) {
+        Ok(root) => root,
+        Err(fault) => {
+            rejected.push((
+                root_label.clone(),
+                map_source_fault(&root_label, fault),
+            ));
+            return (loaded, quarantined, rejected);
+        }
+    };
 
-    let mut seen_ids = BTreeSet::new();
-    for candidate in candidates {
-        let label = display_path(&candidate);
-        let result = load_external_skill_file(&canonical_root, &candidate, source);
+    let mut candidates = Vec::new();
+    let aborted = {
+        let mut walk = ExternalWalk {
+            reader: &reader,
+            root: &root,
+            canonical_root: &canonical_root,
+            candidates: &mut candidates,
+            rejected: &mut rejected,
+            budget: ScanBudget::default(),
+            aborted: false,
+        };
+        walk.collect(None, 0);
+        walk.aborted || walk.budget.aborted
+    };
+    if aborted {
+        candidates.clear();
+        return (loaded, quarantined, rejected);
+    }
+    candidates.sort_by(|left, right| left.label.cmp(&right.label));
+
+    let parsed: Vec<ParsedExternalSkill> = candidates
+        .into_iter()
+        .map(|candidate| {
+            let label = candidate.label;
+            let result = load_external_skill_rel_audited(
+                &reader,
+                &root,
+                &candidate.rel,
+                &label,
+                source,
+            );
+            (label, result)
+        })
+        .collect();
+
+    let mut id_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for (_, result) in &parsed {
+        if let Ok((item, _)) = result {
+            *id_counts.entry(item.skill.id.clone()).or_default() += 1;
+        }
+    }
+
+    for (label, result) in parsed {
         match result {
-            Ok(item) => {
-                if !seen_ids.insert(item.skill.id.clone()) {
+            Ok((item, report)) => {
+                if source != SkillSource::Builtin && is_reserved_builtin_id(&item.skill.id) {
+                    let id = item.skill.id.clone();
+                    rejected.push((
+                        label.clone(),
+                        SkillLoadError::InvalidId {
+                            path: label,
+                            id: format!("{id} (reserved builtin id)"),
+                        },
+                    ));
+                    continue;
+                }
+                if id_counts
+                    .get(&item.skill.id)
+                    .copied()
+                    .is_some_and(|count| count > 1)
+                {
                     let id = item.skill.id.clone();
                     rejected.push((
                         label.clone(),
@@ -249,6 +577,10 @@ pub fn load_skills_from_dir(
                     ));
                     continue;
                 }
+                if report.state == AuditState::NeedsReview {
+                    quarantined.push((item.skill.id, item.content_sha256, report));
+                    continue;
+                }
                 loaded.push(item);
             }
             Err(err) => rejected.push((label, err)),
@@ -256,7 +588,57 @@ pub fn load_skills_from_dir(
     }
 
     loaded.sort_by(|a, b| a.skill.id.cmp(&b.skill.id));
-    (loaded, rejected)
+    (loaded, quarantined, rejected)
+}
+
+fn map_source_fault(path: &str, fault: ReadFault) -> SkillLoadError {
+    match fault {
+        ReadFault::TooLarge => SkillLoadError::FileTooLarge {
+            path: path.to_string(),
+            bytes: MAX_EXTERNAL_SKILL_BYTES + 1,
+            max_bytes: MAX_EXTERNAL_SKILL_BYTES,
+        },
+        ReadFault::LinkOrReparse => SkillLoadError::InvalidPath {
+            path: path.to_string(),
+            reason: "symlink or reparse point is not permitted".to_string(),
+        },
+        ReadFault::OutsideRoot => SkillLoadError::InvalidPath {
+            path: path.to_string(),
+            reason: "path escapes skills directory".to_string(),
+        },
+        ReadFault::BadComponent => SkillLoadError::InvalidPath {
+            path: path.to_string(),
+            reason: "invalid source path component".to_string(),
+        },
+        ReadFault::NotRegular => SkillLoadError::InvalidPath {
+            path: path.to_string(),
+            reason: "skill entry is not a regular file".to_string(),
+        },
+        ReadFault::AccessDenied => SkillLoadError::IoError {
+            path: path.to_string(),
+            reason: "access denied".to_string(),
+        },
+        ReadFault::Changed => SkillLoadError::IoError {
+            path: path.to_string(),
+            reason: "source changed while it was being read".to_string(),
+        },
+        ReadFault::UnsupportedGuarantee => SkillLoadError::IoError {
+            path: path.to_string(),
+            reason: "safe source reading is unsupported on this platform".to_string(),
+        },
+        ReadFault::EntryLimitExceeded { max } => SkillLoadError::InvalidPath {
+            path: path.to_string(),
+            reason: format!("skills directory entry limit exceeded (max {max} entries)"),
+        },
+        ReadFault::NameBudgetExceeded { max } => SkillLoadError::InvalidPath {
+            path: path.to_string(),
+            reason: format!("skills directory entry-name budget exceeded (max {max} bytes)"),
+        },
+        ReadFault::Io(kind) => SkillLoadError::IoError {
+            path: path.to_string(),
+            reason: kind.to_string(),
+        },
+    }
 }
 
 /// Загружает и строго проверяет один внешний файл `SKILL.md` внутри `canonical_root`.
@@ -265,69 +647,103 @@ pub fn load_external_skill_file(
     candidate: &Path,
     source: SkillSource,
 ) -> Result<LoadedSkill, SkillLoadError> {
+    let (item, _report) = load_external_skill_file_audited(canonical_root, candidate, source)?;
+    Ok(item)
+}
+
+/// Загружает один внешний файл `SKILL.md` и возвращает пару `(LoadedSkill, AuditReport)`.
+pub fn load_external_skill_file_audited(
+    canonical_root: &Path,
+    candidate: &Path,
+    source: SkillSource,
+) -> Result<(LoadedSkill, AuditReport), SkillLoadError> {
     let label = display_path(candidate);
-    let canonical_file = fs::canonicalize(candidate).map_err(|err| SkillLoadError::IoError {
-        path: label.clone(),
-        reason: err.to_string(),
-    })?;
-
-    if !canonical_file.starts_with(canonical_root) {
-        return Err(SkillLoadError::InvalidPath {
-            path: label,
+    let relative = candidate
+        .strip_prefix(canonical_root)
+        .map_err(|_| SkillLoadError::InvalidPath {
+            path: label.clone(),
             reason: "path escapes skills directory".to_string(),
-        });
-    }
-
-    let meta = fs::metadata(&canonical_file).map_err(|err| SkillLoadError::IoError {
-        path: label.clone(),
-        reason: err.to_string(),
-    })?;
-    if !meta.is_file() {
+        })?;
+    if relative.as_os_str().is_empty() {
         return Err(SkillLoadError::InvalidPath {
             path: label,
             reason: "skill entry is not a regular file".to_string(),
         });
     }
-    if meta.len() > MAX_EXTERNAL_SKILL_BYTES as u64 {
-        let bytes = usize::try_from(meta.len()).unwrap_or(usize::MAX);
-        return Err(SkillLoadError::FileTooLarge {
-            path: label,
-            bytes,
-            max_bytes: MAX_EXTERNAL_SKILL_BYTES,
-        });
-    }
+    let rel = SourceRel::from_relative_path(relative)
+        .map_err(|fault| map_source_fault(&label, fault))?;
+    let reader = OsSourceReader::new();
+    let root = reader
+        .pin_root(canonical_root)
+        .map_err(|fault| map_source_fault(&label, fault))?;
+    load_external_skill_rel_audited(&reader, &root, &rel, &label, source)
+}
 
-    let file = File::open(&canonical_file).map_err(|err| SkillLoadError::IoError {
-        path: label.clone(),
-        reason: err.to_string(),
-    })?;
-    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0).min(MAX_EXTERNAL_SKILL_BYTES));
-    file.take((MAX_EXTERNAL_SKILL_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)
-        .map_err(|err| SkillLoadError::IoError {
-            path: label.clone(),
-            reason: err.to_string(),
+fn load_external_skill_rel_audited(
+    reader: &OsSourceReader,
+    root: &SourceRoot,
+    rel: &SourceRel,
+    label: &str,
+    source: SkillSource,
+) -> Result<(LoadedSkill, AuditReport), SkillLoadError> {
+    let snapshot = reader
+        .read_at(root, rel, MAX_EXTERNAL_SKILL_BYTES)
+        .map_err(|fault| map_source_fault(label, fault))?
+        .ok_or_else(|| SkillLoadError::IoError {
+            path: label.to_string(),
+            reason: "skill file not found".to_string(),
         })?;
-    if bytes.len() > MAX_EXTERNAL_SKILL_BYTES {
-        return Err(SkillLoadError::FileTooLarge {
-            path: label,
-            bytes: bytes.len(),
-            max_bytes: MAX_EXTERNAL_SKILL_BYTES,
+    let bytes = snapshot.bytes;
+
+    let (skill, content_sha256) = parse_external_skill_bytes(label, &bytes)?;
+    let kind = match source {
+        SkillSource::Builtin => SourceKind::Builtin,
+        SkillSource::User => SourceKind::UserSkill,
+        SkillSource::Project => SourceKind::ProjectSkill,
+    };
+    let report = audit_source(&bytes, kind);
+    if report.state == AuditState::Rejected {
+        let reason = report
+            .findings
+            .first()
+            .map(|f| format!("{}: {}", f.rule, f.safe_excerpt))
+            .unwrap_or_else(|| "rejected by static quarantine audit".to_string());
+        if report.findings.iter().any(|f| f.rule == "reserved_builtin_id") {
+            return Err(SkillLoadError::InvalidId {
+                path: label.to_string(),
+                id: format!("{} (reserved builtin id)", skill.id),
+            });
+        }
+        if report.findings.iter().any(|f| f.rule.starts_with("secret")) {
+            return Err(SkillLoadError::SecretRejected {
+                path: label.to_string(),
+                reason,
+            });
+        }
+        return Err(SkillLoadError::ParseError {
+            path: label.to_string(),
+            reason,
         });
     }
+    let rel_path = source_rel_display(rel);
 
-    let (skill, content_sha256) = parse_external_skill_bytes(&label, &bytes)?;
-    let rel_path = canonical_file
-        .strip_prefix(canonical_root)
-        .map(display_path)
-        .unwrap_or_else(|_| display_path(&canonical_file));
+    Ok((
+        LoadedSkill {
+            skill,
+            source,
+            path: rel_path,
+            content_sha256,
+        },
+        report,
+    ))
+}
 
-    Ok(LoadedSkill {
-        skill,
-        source,
-        path: rel_path,
-        content_sha256,
-    })
+fn source_rel_display(rel: &SourceRel) -> String {
+    rel.parts()
+        .iter()
+        .map(|part| part.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 /// Строго разбирает и валидирует байты внешнего `SKILL.md`, возвращая `(Skill, sha256_hex)`.
@@ -360,7 +776,7 @@ pub fn parse_external_skill_bytes(
         });
     }
 
-    let skill = parse_strict_skill(path, &normalized)?;
+    let skill = parse_strict_skill(path, &normalized, false)?;
     Ok((skill, content_sha256))
 }
 
@@ -456,6 +872,14 @@ pub fn sha256_hex(data: &[u8]) -> String {
     hex
 }
 
+/// Возвращает кэшированный список встроенных скиллов с вычисленными SHA-256.
+pub fn bundled_loaded_skills() -> Result<&'static [LoadedSkill], SkillLoadError> {
+    match BUNDLED_LOADED.get_or_init(load_builtin_entries) {
+        Ok(items) => Ok(items.as_slice()),
+        Err(err) => Err(err.clone()),
+    }
+}
+
 fn load_builtin_entries() -> Result<Vec<LoadedSkill>, SkillLoadError> {
     let registry = SkillRegistry::bundled_cached().map_err(|err| SkillLoadError::ParseError {
         path: "<builtin>".to_string(),
@@ -472,15 +896,32 @@ fn load_builtin_entries() -> Result<Vec<LoadedSkill>, SkillLoadError> {
             .strip_prefix('\u{feff}')
             .unwrap_or(content)
             .replace("\r\n", "\n");
-        let parsed = parse_strict_skill(&path, &normalized)?;
+        let parsed = parse_strict_skill(&path, &normalized, true)?;
+        if raw_by_id.contains_key(&parsed.id) {
+            return Err(SkillLoadError::ParseError {
+                path,
+                reason: format!("duplicate builtin skill id `{}`", parsed.id),
+            });
+        }
         raw_by_id.insert(parsed.id, (path, sha256_hex(content.as_bytes())));
+    }
+
+    let ids: Vec<&str> = registry.all().iter().map(|s| s.id.as_str()).collect();
+    if !validate_builtin_bundle(&ids) {
+        return Err(SkillLoadError::ParseError {
+            path: "<builtin>".to_string(),
+            reason: "builtin skill bundle does not match the 15 reserved IDs".to_string(),
+        });
     }
 
     let mut entries = Vec::with_capacity(registry.all().len());
     for skill in registry.all() {
         let (path, content_sha256) = raw_by_id
             .remove(&skill.id)
-            .unwrap_or_else(|| (format!("{}/SKILL.md", skill.id), String::new()));
+            .ok_or_else(|| SkillLoadError::ParseError {
+                path: "<builtin>".to_string(),
+                reason: format!("missing raw builtin file for `{}`", skill.id),
+            })?;
         entries.push(LoadedSkill {
             skill: skill.clone(),
             source: SkillSource::Builtin,
@@ -491,127 +932,194 @@ fn load_builtin_entries() -> Result<Vec<LoadedSkill>, SkillLoadError> {
     Ok(entries)
 }
 
-fn collect_external_skill_paths(
-    canonical_root: &Path,
-    dir: &Path,
-    depth: usize,
-    visited_dirs: &mut BTreeSet<PathBuf>,
-    candidates: &mut Vec<PathBuf>,
-    rejected: &mut Vec<(String, SkillLoadError)>,
-) {
-    if depth > MAX_DIR_DEPTH || !visited_dirs.insert(dir.to_path_buf()) {
-        return;
+#[derive(Default)]
+struct ScanBudget {
+    entries: usize,
+    name_bytes: usize,
+    aborted: bool,
+}
+
+impl ScanBudget {
+    fn remaining_entries(&self) -> usize {
+        MAX_VISITED_ENTRIES.saturating_sub(self.entries)
     }
 
-    let entries = match fs::read_dir(dir) {
-        Ok(iter) => iter,
-        Err(err) => {
-            let label = display_path(dir);
-            rejected.push((
-                label.clone(),
-                SkillLoadError::IoError {
-                    path: label,
-                    reason: err.to_string(),
-                },
-            ));
-            return;
-        }
-    };
+    fn remaining_name_bytes(&self) -> usize {
+        MAX_VISITED_NAME_BYTES.saturating_sub(self.name_bytes)
+    }
 
-    let mut paths = Vec::new();
-    for entry in entries {
-        match entry {
-            Ok(item) => paths.push(item.path()),
-            Err(err) => {
-                let label = display_path(dir);
-                rejected.push((
-                    label.clone(),
-                    SkillLoadError::IoError {
-                        path: label,
-                        reason: err.to_string(),
-                    },
-                ));
+    fn reserve(&mut self, name_len: usize) -> Result<(), &'static str> {
+        let entries = self.entries.checked_add(1).ok_or(
+            "skills directory entry limit exceeded (max 512 entries)",
+        )?;
+        if entries > MAX_VISITED_ENTRIES {
+            self.aborted = true;
+            return Err("skills directory entry limit exceeded (max 512 entries)");
+        }
+        let name_bytes = self.name_bytes.checked_add(name_len).ok_or(
+            "skills directory entry-name budget exceeded (max 65536 bytes)",
+        )?;
+        if name_bytes > MAX_VISITED_NAME_BYTES {
+            self.aborted = true;
+            return Err("skills directory entry-name budget exceeded (max 65536 bytes)");
+        }
+        self.entries = entries;
+        self.name_bytes = name_bytes;
+        Ok(())
+    }
+}
+
+struct ExternalCandidate {
+    rel: SourceRel,
+    label: String,
+}
+
+fn extend_external_rel(
+    parent: Option<&SourceRel>,
+    name: &OsStr,
+) -> Result<SourceRel, ReadFault> {
+    let mut parts: Vec<OsString> = Vec::with_capacity(
+        parent.map_or(1, |value| value.parts().len().saturating_add(1)),
+    );
+    if let Some(parent) = parent {
+        parts.extend(parent.parts().iter().cloned());
+    }
+    parts.push(name.to_os_string());
+    SourceRel::from_parts(parts)
+}
+
+fn external_entry_label(
+    canonical_root: &Path,
+    parent: Option<&SourceRel>,
+    name: &OsStr,
+) -> String {
+    let mut path = canonical_root.to_path_buf();
+    if let Some(parent) = parent {
+        for part in parent.parts() {
+            path.push(part);
+        }
+    }
+    path.push(name);
+    display_path(&path)
+}
+
+struct ExternalWalk<'a> {
+    reader: &'a OsSourceReader,
+    root: &'a SourceRoot,
+    canonical_root: &'a Path,
+    candidates: &'a mut Vec<ExternalCandidate>,
+    rejected: &'a mut Vec<(String, SkillLoadError)>,
+    budget: ScanBudget,
+    aborted: bool,
+}
+
+impl ExternalWalk<'_> {
+    fn dir_label(&self, rel_dir: Option<&SourceRel>) -> String {
+        let mut path = self.canonical_root.to_path_buf();
+        if let Some(rel) = rel_dir {
+            for part in rel.parts() {
+                path.push(part);
             }
         }
+        display_path(&path)
     }
-    paths.sort();
 
-    for path in paths {
-        let file_name = path.file_name().and_then(|name| name.to_str());
-        let sym_meta = match fs::symlink_metadata(&path) {
-            Ok(meta) => meta,
-            Err(err) => {
-                let label = display_path(&path);
-                rejected.push((
-                    label.clone(),
-                    SkillLoadError::IoError {
-                        path: label,
-                        reason: err.to_string(),
-                    },
-                ));
-                continue;
+    fn fail(&mut self, label: String, error: SkillLoadError) {
+        self.rejected.push((label, error));
+        self.aborted = true;
+    }
+
+    fn collect(&mut self, rel_dir: Option<SourceRel>, depth: usize) {
+        if self.aborted || self.budget.aborted || depth > MAX_DIR_DEPTH {
+            return;
+        }
+
+        let entries: Vec<SourceDirEntry> = match self.reader.list_dir_limited(
+            self.root,
+            rel_dir.as_ref(),
+            self.budget.remaining_entries(),
+            self.budget.remaining_name_bytes(),
+        ) {
+            Ok(entries) => entries,
+            Err(fault) => {
+                let label = self.dir_label(rel_dir.as_ref());
+                let error = map_source_fault(&label, fault);
+                self.fail(label, error);
+                return;
             }
         };
 
-        let is_symlink = sym_meta.file_type().is_symlink();
-        if is_symlink {
-            let resolved = match fs::canonicalize(&path) {
-                Ok(target) => target,
-                Err(_) => {
-                    let label = display_path(&path);
-                    rejected.push((
-                        label.clone(),
-                        SkillLoadError::InvalidPath {
-                            path: label,
-                            reason: "broken symlink in skills directory".to_string(),
-                        },
-                    ));
-                    continue;
-                }
-            };
-            if !resolved.starts_with(canonical_root) {
-                let label = display_path(&path);
-                rejected.push((
-                    label.clone(),
-                    SkillLoadError::InvalidPath {
-                        path: label,
-                        reason: "symlink escapes skills directory".to_string(),
-                    },
-                ));
-                continue;
+        let mut entries = entries;
+        for entry in &entries {
+            if self.aborted || self.budget.aborted {
+                return;
             }
-            if resolved.is_dir() {
-                if depth < MAX_DIR_DEPTH {
-                    collect_external_skill_paths(
-                        canonical_root,
-                        &resolved,
-                        depth + 1,
-                        visited_dirs,
-                        candidates,
-                        rejected,
-                    );
-                }
-                continue;
+            let name_len = entry.name.as_os_str().as_encoded_bytes().len();
+            if let Err(reason) = self.budget.reserve(name_len) {
+                let label = self.dir_label(rel_dir.as_ref());
+                let error = SkillLoadError::InvalidPath {
+                    path: label.clone(),
+                    reason: reason.to_string(),
+                };
+                self.fail(label, error);
+                return;
             }
-            if file_name == Some("SKILL.md") {
-                candidates.push(path);
-            }
-            continue;
         }
+        entries.sort_by(|left, right| left.name.cmp(&right.name));
 
-        if sym_meta.is_dir() {
-            if depth < MAX_DIR_DEPTH {
-                collect_external_skill_paths(
-                    canonical_root,
-                    &path,
-                    depth + 1,
-                    visited_dirs,
-                    candidates,
-                    rejected,
-                );
+        for entry in entries {
+            if self.aborted || self.budget.aborted {
+                return;
             }
-        } else if file_name == Some("SKILL.md") {
-            candidates.push(path);
+            let label =
+                external_entry_label(self.canonical_root, rel_dir.as_ref(), &entry.name);
+            match entry.kind {
+                SourceEntryKind::Symlink => {
+                    let error = SkillLoadError::InvalidPath {
+                        path: label.clone(),
+                        reason: "symlink or reparse point is not permitted in skills directory"
+                            .to_string(),
+                    };
+                    self.fail(label, error);
+                    return;
+                }
+                SourceEntryKind::Dir => {
+                    if depth < MAX_DIR_DEPTH {
+                        let rel = match extend_external_rel(rel_dir.as_ref(), &entry.name) {
+                            Ok(rel) => rel,
+                            Err(fault) => {
+                                let error = map_source_fault(&label, fault);
+                                self.fail(label, error);
+                                return;
+                            }
+                        };
+                        self.collect(Some(rel), depth + 1);
+                    }
+                }
+                SourceEntryKind::File => {
+                    if entry.name.as_os_str() == "SKILL.md" {
+                        let rel = match extend_external_rel(rel_dir.as_ref(), &entry.name) {
+                            Ok(rel) => rel,
+                            Err(fault) => {
+                                let error = map_source_fault(&label, fault);
+                                self.fail(label, error);
+                                return;
+                            }
+                        };
+                        self.candidates.push(ExternalCandidate { rel, label });
+                    }
+                }
+                SourceEntryKind::Other => {
+                    if entry.name.as_os_str() == "SKILL.md" {
+                        let error = SkillLoadError::InvalidPath {
+                            path: label.clone(),
+                            reason: "skill entry is not a regular file".to_string(),
+                        };
+                        self.fail(label, error);
+                        return;
+                    }
+                }
+            }
         }
     }
 }
@@ -621,7 +1129,11 @@ enum StrictFrontmatterValue {
     List(Vec<String>),
 }
 
-fn parse_strict_skill(path: &str, normalized: &str) -> Result<Skill, SkillLoadError> {
+fn parse_strict_skill(
+    path: &str,
+    normalized: &str,
+    allow_reserved_builtin: bool,
+) -> Result<Skill, SkillLoadError> {
     let mut lines = normalized.lines();
     if lines.next() != Some("---") {
         return Err(SkillLoadError::ParseError {
@@ -657,7 +1169,12 @@ fn parse_strict_skill(path: &str, normalized: &str) -> Result<Skill, SkillLoadEr
     let fields = parse_strict_frontmatter(path, &front_lines)?;
 
     let id = require_strict_scalar(path, &fields, "id")?;
-    if !is_valid_skill_id(&id) {
+    let id_is_valid = if allow_reserved_builtin {
+        parse_skill_id(&id, true).is_ok()
+    } else {
+        parse_external_id(&id).is_ok()
+    };
+    if !id_is_valid {
         return Err(SkillLoadError::InvalidId {
             path: path.to_string(),
             id,
@@ -901,14 +1418,6 @@ fn parse_strict_inline_list(
     Ok(items)
 }
 
-fn is_valid_skill_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= MAX_SKILL_ID_LEN
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
-}
-
 fn detect_secret_pattern(text: &str) -> Option<&'static str> {
     let lower = text.to_ascii_lowercase();
 
@@ -1000,6 +1509,14 @@ fn contains_dotenv_reference(lower: &str) -> bool {
         if after == bytes.len()
             || !(bytes[after].is_ascii_alphanumeric() || bytes[after] == b'_')
         {
+            let tail = &lower[after.min(lower.len())..];
+            if tail.starts_with(".example")
+                || tail.starts_with(".sample")
+                || tail.starts_with(".template")
+                || tail.starts_with(".dist")
+            {
+                continue;
+            }
             return true;
         }
     }

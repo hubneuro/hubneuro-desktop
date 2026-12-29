@@ -15,15 +15,24 @@ use gpui_component::{
 };
 use gpui_kit_assets::IconName;
 use hubneuro_core::media::{
-    AspectRatio, EditOp, FfmpegInfo, IMAGE_DAILY_LIMIT, ImageSize, MAX_IMAGE_PROMPT_CHARS,
-    MAX_STORYBOARD_SCENES, MediaAsset, MediaProject, MediaProjectBundle, MediaQuotaSnapshot,
-    NewMediaScene, PreparedEditCommand, StoryboardEstimate, TTS_CHUNK_TARGET_CHARS,
-    TTS_DAILY_LIMIT, VoicePreset, default_storyboard_scenes, estimate_storyboard,
-    split_speech_chunks, validate_edit_op,
+    AspectRatio, EditOp, EndpointSnapshot, FfmpegInfo, IMAGE_DAILY_LIMIT, ImageSize,
+    MAX_IMAGE_PROMPT_CHARS, MAX_STORYBOARD_SCENES, MEDIA_PROFILE_UNAVAILABLE_RU,
+    MEDIA_RECIPIENT_DEFAULT_LABEL_RU, MediaAsset, MediaEndpointProfile, MediaProject,
+    MediaProjectBundle, MediaQuotaSnapshot, NewMediaScene, PreparedEditCommand, Recipient, Slot,
+    StoryboardEstimate, TTS_CHUNK_TARGET_CHARS, TTS_DAILY_LIMIT, VoicePreset,
+    default_storyboard_scenes, estimate_storyboard, split_speech_chunks, validate_edit_op,
 };
 
 use crate::helpers::ru_plural;
+use crate::studio_state::{
+    CheckedEdit, Editor, OpKey, PendingStudioNav, QuotaView, paginate_projects,
+};
 use crate::theme;
+
+pub const UNBIND_CONFIRM_RU: &str = "Отвязать файл от сцены? Файл останется в библиотеке.";
+pub const DIRTY_SCENE_PROMPT_RU: &str =
+    "В сцене есть несохранённые изменения. Сохранить перед переходом?";
+pub const DRAFT_EXPORT_LABEL_RU: &str = "Черновой комплект (с перечнем пропусков)";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StudioTab {
@@ -439,12 +448,19 @@ pub fn open_folder_in_os(path: &Path) -> Result<(), String> {
 /// Persistent UI state for the Studio view.
 pub struct StudioState {
     pub tab: StudioTab,
+    pub editor: Editor,
+    pub studio_epoch: u64,
+    pub next_op_seq: u64,
+    pub active_op: Option<OpKey>,
     pub quota: Option<MediaQuotaSnapshot>,
+    pub quota_view: QuotaView,
     pub ffmpeg_info: Option<FfmpegInfo>,
     pub media_root: Option<PathBuf>,
     pub recent_images: Vec<MediaAsset>,
     pub recent_speech: Vec<MediaAsset>,
     pub projects: Vec<MediaProject>,
+    pub project_page: usize,
+    pub projects_per_page: usize,
     pub active_project: Option<MediaProjectBundle>,
     pub selected_size: ImageSize,
     pub selected_voice: VoicePreset,
@@ -453,8 +469,15 @@ pub struct StudioState {
     pub edit_crop_aspect: AspectRatio,
     pub edit_preview: Option<String>,
     pub prepared_edit: Option<PreparedEditCommand>,
+    pub checked_edit: Option<CheckedEdit>,
     pub draft_scenes: Vec<NewMediaScene>,
+    pub draft_scene_ids: Vec<u64>,
+    pub next_draft_scene_id: u64,
     pub editing_scene_idx: usize,
+    pub dirty_scene: bool,
+    pub pending_unbind: Option<(i64, Slot)>,
+    pub pending_nav_confirm: Option<PendingStudioNav>,
+    pub incomplete_export_offered: bool,
     pub cooldown_until_epoch: i64,
     pub tts_cooldown_until_epoch: i64,
     pub busy: bool,
@@ -463,18 +486,33 @@ pub struct StudioState {
     pub status_is_error: bool,
     pub last_export_dir: Option<PathBuf>,
     pub last_render_path: Option<PathBuf>,
+    pub image_recipient: Recipient,
+    pub speech_recipient: Recipient,
+    pub media_profiles: Vec<MediaEndpointProfile>,
+    pub image_endpoint_status: Option<Result<EndpointSnapshot, String>>,
+    pub speech_endpoint_status: Option<Result<EndpointSnapshot, String>>,
 }
 
 impl Default for StudioState {
     fn default() -> Self {
+        let draft_scenes = default_storyboard_scenes();
+        let draft_scene_ids: Vec<u64> = (1..=draft_scenes.len() as u64).collect();
+        let next_draft_scene_id = draft_scene_ids.len() as u64 + 1;
         Self {
             tab: StudioTab::Photo,
+            editor: Editor::Draft { id: 1, scene: 1 },
+            studio_epoch: 0,
+            next_op_seq: 0,
+            active_op: None,
             quota: None,
+            quota_view: QuotaView::Loading,
             ffmpeg_info: None,
             media_root: None,
             recent_images: Vec::new(),
             recent_speech: Vec::new(),
             projects: Vec::new(),
+            project_page: 0,
+            projects_per_page: 6,
             active_project: None,
             selected_size: ImageSize::S1024,
             selected_voice: VoicePreset::Svetlana,
@@ -483,8 +521,15 @@ impl Default for StudioState {
             edit_crop_aspect: AspectRatio::Portrait9x16,
             edit_preview: None,
             prepared_edit: None,
-            draft_scenes: default_storyboard_scenes(),
+            checked_edit: None,
+            draft_scenes,
+            draft_scene_ids,
+            next_draft_scene_id,
             editing_scene_idx: 0,
+            dirty_scene: false,
+            pending_unbind: None,
+            pending_nav_confirm: None,
+            incomplete_export_offered: false,
             cooldown_until_epoch: 0,
             tts_cooldown_until_epoch: 0,
             busy: false,
@@ -493,17 +538,61 @@ impl Default for StudioState {
             status_is_error: false,
             last_export_dir: None,
             last_render_path: None,
+            image_recipient: Recipient::AppDefault,
+            speech_recipient: Recipient::AppDefault,
+            media_profiles: Vec::new(),
+            image_endpoint_status: None,
+            speech_endpoint_status: None,
         }
     }
 }
 
 impl StudioState {
+    pub fn endpoint_status_for(&self, kind: hubneuro_core::media::MediaKind) -> Option<&Result<EndpointSnapshot, String>> {
+        match kind {
+            hubneuro_core::media::MediaKind::Image => self.image_endpoint_status.as_ref(),
+            hubneuro_core::media::MediaKind::Speech => self.speech_endpoint_status.as_ref(),
+            _ => None,
+        }
+    }
+
+    pub fn is_endpoint_blocked(&self, kind: hubneuro_core::media::MediaKind) -> bool {
+        let recipient = match kind {
+            hubneuro_core::media::MediaKind::Image => &self.image_recipient,
+            hubneuro_core::media::MediaKind::Speech => &self.speech_recipient,
+            _ => return false,
+        };
+        if !recipient.is_saved() {
+            return false;
+        }
+        !matches!(self.endpoint_status_for(kind), Some(Ok(_)))
+    }
+
+    pub fn recipient_is_hubneuro_default(
+        &self,
+        kind: hubneuro_core::media::MediaKind,
+        app_is_hubneuro_default: bool,
+    ) -> bool {
+        let recipient = match kind {
+            hubneuro_core::media::MediaKind::Image => &self.image_recipient,
+            hubneuro_core::media::MediaKind::Speech => &self.speech_recipient,
+            _ => return app_is_hubneuro_default,
+        };
+        !recipient.is_saved() && app_is_hubneuro_default
+    }
     pub fn apply_quota(&mut self, quota: MediaQuotaSnapshot, now_secs: i64) {
         self.cooldown_until_epoch =
             now_secs.saturating_add(quota.image_cooldown_remaining_secs as i64);
         self.tts_cooldown_until_epoch =
             now_secs.saturating_add(quota.tts_cooldown_remaining_secs as i64);
+        self.quota_view = QuotaView::Estimate(quota.clone());
         self.quota = Some(quota);
+    }
+
+    pub fn invalidate_edit_plan(&mut self) {
+        self.prepared_edit = None;
+        self.checked_edit = None;
+        self.edit_preview = None;
     }
 
     pub fn image_cooldown_left(&self, now_secs: i64) -> u64 {
@@ -543,19 +632,29 @@ pub struct StudioCallbacks {
     pub on_select_size: UiValueAction<ImageSize>,
     pub on_select_voice: UiValueAction<VoicePreset>,
     pub on_select_aspect: UiValueAction<AspectRatio>,
+    pub on_select_image_recipient: UiValueAction<Recipient>,
+    pub on_select_speech_recipient: UiValueAction<Recipient>,
     pub on_improve_prompt: UiAction,
     pub on_generate_image: UiAction,
     pub on_generate_speech: UiAction,
     pub on_create_project: UiAction,
+    pub on_new_draft: UiAction,
     pub on_select_project: UiValueAction<i64>,
+    pub on_project_page: UiValueAction<usize>,
     pub on_select_scene_idx: UiValueAction<usize>,
     pub on_add_scene: UiAction,
     pub on_save_scene: UiAction,
+    pub on_confirm_nav_save: UiAction,
+    pub on_confirm_nav_discard: UiAction,
+    pub on_cancel_nav: UiAction,
     pub on_generate_missing_scenes: UiAction,
     pub on_regenerate_scene_image: UiValueAction<i64>,
     pub on_regenerate_scene_audio: UiValueAction<i64>,
+    pub on_confirm_unbind: UiAction,
+    pub on_cancel_unbind: UiAction,
     pub on_render_mp4: UiAction,
     pub on_export_bundle: UiAction,
+    pub on_export_draft_bundle: UiAction,
     pub on_select_edit_kind: UiValueAction<EditOpKind>,
     pub on_select_edit_crop: UiValueAction<AspectRatio>,
     pub on_preview_edit: UiAction,
@@ -685,26 +784,34 @@ pub fn render_studio_view(
                         .items_center()
                         .gap(px(6.))
                         .child(quota_badge(
-                            format_quota_slots_badge_for_endpoint(
-                                "Фото",
-                                img_rem,
-                                img_lim,
-                                is_hubneuro_default,
-                            ),
-                            if img_rem == 0 {
+                            match &state.quota_view {
+                                QuotaView::Loading => "Фото: загрузка…".to_owned(),
+                                QuotaView::Unknown => "Фото: лимит неизвестен".to_owned(),
+                                QuotaView::Estimate(_) => format_quota_slots_badge_for_endpoint(
+                                    "Фото",
+                                    img_rem,
+                                    img_lim,
+                                    is_hubneuro_default,
+                                ),
+                            },
+                            if matches!(state.quota_view, QuotaView::Estimate(_)) && img_rem == 0 {
                                 theme::warning()
                             } else {
                                 theme::accent()
                             },
                         ))
                         .child(quota_badge(
-                            format_quota_slots_badge_for_endpoint(
-                                "Озвучка",
-                                tts_rem,
-                                tts_lim,
-                                is_hubneuro_default,
-                            ),
-                            if tts_rem == 0 {
+                            match &state.quota_view {
+                                QuotaView::Loading => "Озвучка: загрузка…".to_owned(),
+                                QuotaView::Unknown => "Озвучка: лимит неизвестен".to_owned(),
+                                QuotaView::Estimate(_) => format_quota_slots_badge_for_endpoint(
+                                    "Озвучка",
+                                    tts_rem,
+                                    tts_lim,
+                                    is_hubneuro_default,
+                                ),
+                            },
+                            if matches!(state.quota_view, QuotaView::Estimate(_)) && tts_rem == 0 {
                                 theme::warning()
                             } else {
                                 theme::success()
@@ -734,10 +841,18 @@ pub fn render_studio_view(
         .child(tabs);
 
     let on_open_path = cb.on_open_path;
+    let img_is_hubneuro = state.recipient_is_hubneuro_default(
+        hubneuro_core::media::MediaKind::Image,
+        is_hubneuro_default,
+    );
+    let tts_is_hubneuro = state.recipient_is_hubneuro_default(
+        hubneuro_core::media::MediaKind::Speech,
+        is_hubneuro_default,
+    );
     let body = match state.tab {
         StudioTab::Photo => render_photo_tab(
             state,
-            is_hubneuro_default,
+            img_is_hubneuro,
             photo_prompt_len,
             img_rem,
             img_lim,
@@ -745,6 +860,7 @@ pub fn render_studio_view(
             photo_prompt_input,
             mono_font,
             cb.on_select_size,
+            cb.on_select_image_recipient,
             cb.on_improve_prompt,
             cb.on_generate_image,
             on_open_media_root,
@@ -753,7 +869,7 @@ pub fn render_studio_view(
         .into_any_element(),
         StudioTab::Speech => render_speech_tab(
             state,
-            is_hubneuro_default,
+            tts_is_hubneuro,
             speech_text_value,
             tts_rem,
             tts_lim,
@@ -761,6 +877,7 @@ pub fn render_studio_view(
             speech_text_input,
             mono_font,
             cb.on_select_voice,
+            cb.on_select_speech_recipient,
             cb.on_generate_speech,
             on_open_media_root,
             std::rc::Rc::clone(&on_open_path),
@@ -768,7 +885,7 @@ pub fn render_studio_view(
         .into_any_element(),
         StudioTab::Storyboard => render_storyboard_tab(
             state,
-            is_hubneuro_default,
+            img_is_hubneuro && tts_is_hubneuro,
             ffmpeg_ready,
             img_cooldown,
             project_title_input,
@@ -777,16 +894,26 @@ pub fn render_studio_view(
             mono_font,
             cb.on_select_aspect,
             cb.on_select_voice,
+            cb.on_select_image_recipient,
+            cb.on_select_speech_recipient,
             cb.on_create_project,
+            cb.on_new_draft,
             cb.on_select_project,
+            cb.on_project_page,
             cb.on_select_scene_idx,
             cb.on_add_scene,
             cb.on_save_scene,
+            cb.on_confirm_nav_save,
+            cb.on_confirm_nav_discard,
+            cb.on_cancel_nav,
             cb.on_generate_missing_scenes,
             cb.on_regenerate_scene_image,
             cb.on_regenerate_scene_audio,
+            cb.on_confirm_unbind,
+            cb.on_cancel_unbind,
             cb.on_render_mp4,
             cb.on_export_bundle,
+            cb.on_export_draft_bundle,
             std::rc::Rc::clone(&on_open_path),
         )
         .into_any_element(),
@@ -866,12 +993,14 @@ fn render_photo_tab(
     photo_prompt_input: &gpui::Entity<InputState>,
     mono_font: SharedString,
     on_select_size: UiValueAction<ImageSize>,
+    on_select_image_recipient: UiValueAction<Recipient>,
     on_improve_prompt: UiAction,
     on_generate_image: UiAction,
     on_open_media_root: UiAction,
     on_open_path: OpenPathAction,
 ) -> impl IntoElement {
     let over_limit = prompt_len > MAX_IMAGE_PROMPT_CHARS;
+    let endpoint_blocked = state.is_endpoint_blocked(hubneuro_core::media::MediaKind::Image);
     let on_size = std::rc::Rc::new(on_select_size);
     let mut size_chips = h_flex().flex_wrap().items_center().gap(px(6.));
     for &size in ImageSize::ALL {
@@ -893,11 +1022,20 @@ fn render_photo_tab(
         "Создать фото".to_owned()
     };
 
-    let can_generate = !state.busy && img_cooldown == 0 && img_rem > 0 && !over_limit;
+    let can_generate =
+        !state.busy && !endpoint_blocked && img_cooldown == 0 && img_rem > 0 && !over_limit;
 
     v_flex()
         .w_full()
         .gap(px(14.))
+        .child(render_recipient_selector(
+            "image",
+            "Получатель для фото",
+            &state.image_recipient,
+            &state.media_profiles,
+            state.image_endpoint_status.as_ref(),
+            on_select_image_recipient,
+        ))
         .child(
             v_flex()
                 .w_full()
@@ -1004,10 +1142,12 @@ fn render_speech_tab(
     speech_text_input: &gpui::Entity<InputState>,
     mono_font: SharedString,
     on_select_voice: UiValueAction<VoicePreset>,
+    on_select_speech_recipient: UiValueAction<Recipient>,
     on_generate_speech: UiAction,
     on_open_media_root: UiAction,
     on_open_path: OpenPathAction,
 ) -> impl IntoElement {
+    let endpoint_blocked = state.is_endpoint_blocked(hubneuro_core::media::MediaKind::Speech);
     let char_count = speech_text.trim().chars().count();
     let chunks = if speech_text.trim().is_empty() {
         Vec::new()
@@ -1051,6 +1191,14 @@ fn render_speech_tab(
     v_flex()
         .w_full()
         .gap(px(14.))
+        .child(render_recipient_selector(
+            "speech",
+            "Получатель для озвучки",
+            &state.speech_recipient,
+            &state.media_profiles,
+            state.speech_endpoint_status.as_ref(),
+            on_select_speech_recipient,
+        ))
         .child(
             v_flex()
                 .w_full()
@@ -1109,7 +1257,12 @@ fn render_speech_tab(
                             Button::new("studio-generate-speech")
                                 .primary()
                                 .label(speak_label)
-                                .disabled(state.busy || tts_cooldown > 0 || tts_rem == 0)
+                                .disabled(
+                                    state.busy
+                                        || endpoint_blocked
+                                        || tts_cooldown > 0
+                                        || tts_rem == 0,
+                                )
                                 .on_click(move |_, window, cx| on_generate_speech(window, cx)),
                         )
                         .child(
@@ -1142,16 +1295,26 @@ fn render_storyboard_tab(
     mono_font: SharedString,
     on_select_aspect: UiValueAction<AspectRatio>,
     on_select_voice: UiValueAction<VoicePreset>,
+    on_select_image_recipient: UiValueAction<Recipient>,
+    on_select_speech_recipient: UiValueAction<Recipient>,
     on_create_project: UiAction,
+    on_new_draft: UiAction,
     on_select_project: UiValueAction<i64>,
+    on_project_page: UiValueAction<usize>,
     on_select_scene_idx: UiValueAction<usize>,
     on_add_scene: UiAction,
     on_save_scene: UiAction,
+    on_confirm_nav_save: UiAction,
+    on_confirm_nav_discard: UiAction,
+    on_cancel_nav: UiAction,
     on_generate_missing_scenes: UiAction,
     on_regenerate_scene_image: UiValueAction<i64>,
     on_regenerate_scene_audio: UiValueAction<i64>,
+    on_confirm_unbind: UiAction,
+    on_cancel_unbind: UiAction,
     on_render_mp4: UiAction,
     on_export_bundle: UiAction,
+    on_export_draft_bundle: UiAction,
     on_open_path: OpenPathAction,
 ) -> impl IntoElement {
     let on_aspect = std::rc::Rc::new(on_select_aspect);
@@ -1222,8 +1385,11 @@ fn render_storyboard_tab(
     });
 
     let on_project = std::rc::Rc::new(on_select_project);
+    let on_page = std::rc::Rc::new(on_project_page);
+    let (page_slice, cur_page, total_pages) =
+        paginate_projects(&state.projects, state.project_page, state.projects_per_page);
     let mut project_chips = h_flex().flex_wrap().items_center().gap(px(6.));
-    for proj in state.projects.iter().take(6) {
+    for proj in page_slice {
         let active = state
             .active_project
             .as_ref()
@@ -1237,9 +1403,73 @@ fn render_storyboard_tab(
             move |_, window, cx| cb(pid, window, cx),
         ));
     }
+    if total_pages > 1 {
+        let prev_cb = std::rc::Rc::clone(&on_page);
+        let next_cb = std::rc::Rc::clone(&on_page);
+        project_chips = project_chips
+            .child(
+                Button::new("studio-proj-prev")
+                    .outline()
+                    .label("‹")
+                    .disabled(cur_page == 0)
+                    .on_click(move |_, window, cx| prev_cb(cur_page.saturating_sub(1), window, cx)),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme::text_muted())
+                    .child(SharedString::from(format!("{}/{}", cur_page + 1, total_pages))),
+            )
+            .child(
+                Button::new("studio-proj-next")
+                    .outline()
+                    .label("›")
+                    .disabled(cur_page + 1 >= total_pages)
+                    .on_click(move |_, window, cx| next_cb(cur_page + 1, window, cx)),
+            );
+    }
 
-    let mut root = v_flex().w_full().gap(px(14.)).child(
-        v_flex()
+    let missing_img_blocked = state
+        .active_project
+        .as_ref()
+        .is_some_and(|b| {
+            b.scenes
+                .iter()
+                .any(|s| s.image_asset_id.is_none() && !s.prompt.trim().is_empty())
+        })
+        && state.is_endpoint_blocked(hubneuro_core::media::MediaKind::Image);
+    let missing_tts_blocked = state
+        .active_project
+        .as_ref()
+        .is_some_and(|b| {
+            b.scenes
+                .iter()
+                .any(|s| s.audio_asset_id.is_none() && !s.narration.trim().is_empty())
+        })
+        && state.is_endpoint_blocked(hubneuro_core::media::MediaKind::Speech);
+    let storyboard_gen_blocked = missing_img_blocked || missing_tts_blocked;
+
+    let mut root = v_flex()
+        .w_full()
+        .gap(px(14.))
+        .child(render_recipient_selector(
+            "sb-image",
+            "Получатель для фото сцен",
+            &state.image_recipient,
+            &state.media_profiles,
+            state.image_endpoint_status.as_ref(),
+            on_select_image_recipient,
+        ))
+        .child(render_recipient_selector(
+            "sb-speech",
+            "Получатель для озвучки сцен",
+            &state.speech_recipient,
+            &state.media_profiles,
+            state.speech_endpoint_status.as_ref(),
+            on_select_speech_recipient,
+        ))
+        .child(
+            v_flex()
             .w_full()
             .p(px(18.))
             .gap(px(12.))
@@ -1269,6 +1499,15 @@ fn render_storyboard_tab(
                             .disabled(state.busy)
                             .on_click(move |_, window, cx| on_create_project(window, cx)),
                     )
+                    .when(state.active_project.is_some(), |row| {
+                        row.child(
+                            Button::new("studio-new-draft")
+                                .outline()
+                                .label("Новый черновик")
+                                .disabled(state.busy)
+                                .on_click(move |_, window, cx| on_new_draft(window, cx)),
+                        )
+                    })
                     .when(
                         state.active_project.is_none()
                             && state.draft_scenes.len() < MAX_STORYBOARD_SCENES,
@@ -1394,7 +1633,7 @@ fn render_storyboard_tab(
                             Button::new("studio-gen-missing")
                                 .primary()
                                 .label(gen_label)
-                                .disabled(state.busy)
+                                .disabled(state.busy || storyboard_gen_blocked)
                                 .on_click(move |_, window, cx| {
                                     on_generate_missing_scenes(window, cx)
                                 }),
@@ -1415,8 +1654,69 @@ fn render_storyboard_tab(
                                 .disabled(state.busy)
                                 .on_click(move |_, window, cx| on_export_bundle(window, cx)),
                         )
+                        .when(state.incomplete_export_offered, |r| {
+                            r.child(
+                                Button::new("studio-export-draft-bundle")
+                                    .outline()
+                                    .label(DRAFT_EXPORT_LABEL_RU)
+                                    .disabled(state.busy)
+                                    .on_click(move |_, window, cx| {
+                                        on_export_draft_bundle(window, cx)
+                                    }),
+                            )
+                        })
                     }),
-            ),
+            )
+            .when(state.pending_nav_confirm.is_some(), |box_el| {
+                box_el.child(
+                    h_flex()
+                        .w_full()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .p(px(10.))
+                        .rounded(px(9.))
+                        .bg(theme::warning_soft())
+                        .border_1()
+                        .border_color(theme::warning())
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(theme::text_primary())
+                                .child(DIRTY_SCENE_PROMPT_RU),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_none()
+                                .gap(px(6.))
+                                .child(
+                                    Button::new("studio-nav-save")
+                                        .primary()
+                                        .label("Сохранить")
+                                        .on_click(move |_, window, cx| {
+                                            on_confirm_nav_save(window, cx)
+                                        }),
+                                )
+                                .child(
+                                    Button::new("studio-nav-discard")
+                                        .outline()
+                                        .label("Отбросить")
+                                        .on_click(move |_, window, cx| {
+                                            on_confirm_nav_discard(window, cx)
+                                        }),
+                                )
+                                .child(
+                                    Button::new("studio-nav-stay")
+                                        .outline()
+                                        .label("Остаться")
+                                        .on_click(move |_, window, cx| on_cancel_nav(window, cx)),
+                                ),
+                        ),
+                )
+            }),
     );
 
     if let Some(bundle) = state.active_project.as_ref() {
@@ -1518,16 +1818,60 @@ fn render_storyboard_tab(
                             .child(
                                 Button::new(SharedString::from(format!("regen-img-{sid}")))
                                     .outline()
-                                    .label("Заменить фото")
+                                    .label("Отвязать фото")
                                     .disabled(state.busy || scene.image_asset_id.is_none())
                                     .on_click(move |_, window, cx| img_cb(sid, window, cx)),
                             )
                             .child(
                                 Button::new(SharedString::from(format!("regen-aud-{sid}")))
                                     .outline()
-                                    .label("Заменить озвучку")
+                                    .label("Отвязать озвучку")
                                     .disabled(state.busy || scene.audio_asset_id.is_none())
                                     .on_click(move |_, window, cx| aud_cb(sid, window, cx)),
+                            ),
+                    ),
+            );
+        }
+
+        if let Some((unbind_sid, slot)) = state.pending_unbind {
+            scenes_list = scenes_list.child(
+                h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .p(px(10.))
+                    .rounded(px(9.))
+                    .bg(theme::warning_soft())
+                    .border_1()
+                    .border_color(theme::warning())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(theme::text_primary())
+                            .child(SharedString::from(format!(
+                                "{UNBIND_CONFIRM_RU} (сцена #{unbind_sid}, {})",
+                                slot.label_ru()
+                            ))),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .gap(px(6.))
+                            .child(
+                                Button::new("studio-unbind-cancel")
+                                    .primary()
+                                    .label("Отмена")
+                                    .on_click(move |_, window, cx| on_cancel_unbind(window, cx)),
+                            )
+                            .child(
+                                Button::new("studio-unbind-confirm")
+                                    .outline()
+                                    .label("Отвязать")
+                                    .on_click(move |_, window, cx| on_confirm_unbind(window, cx)),
                             ),
                     ),
             );
@@ -1788,7 +2132,7 @@ fn render_edit_tab(
                     Button::new("studio-edit-run")
                         .primary()
                         .label("Запустить монтаж")
-                        .disabled(state.busy || !ffmpeg_ready || state.prepared_edit.is_none())
+                        .disabled(state.busy || !ffmpeg_ready || state.checked_edit.is_none())
                         .on_click(move |_, window, cx| on_run_edit(window, cx)),
                 ),
         )
@@ -1945,6 +2289,103 @@ fn quota_badge(label: String, color: gpui::Hsla) -> impl IntoElement {
         .font_medium()
         .text_color(color)
         .child(SharedString::from(label))
+}
+
+fn render_recipient_selector(
+    id_prefix: &str,
+    label: &str,
+    selected: &Recipient,
+    profiles: &[MediaEndpointProfile],
+    status: Option<&Result<EndpointSnapshot, String>>,
+    on_select: UiValueAction<Recipient>,
+) -> impl IntoElement {
+    let on_select = std::rc::Rc::new(on_select);
+    let mut chips = h_flex().flex_wrap().items_center().gap(px(6.));
+    chips = chips.child(chip_button(
+        format!("studio-rcpt-{id_prefix}-default"),
+        MEDIA_RECIPIENT_DEFAULT_LABEL_RU,
+        !selected.is_saved(),
+        {
+            let cb = std::rc::Rc::clone(&on_select);
+            move |_, window, cx| cb(Recipient::AppDefault, window, cx)
+        },
+    ));
+    for profile in profiles {
+        let active = selected.saved_id() == Some(profile.id.as_str());
+        let pid = profile.id.clone();
+        let cb = std::rc::Rc::clone(&on_select);
+        chips = chips.child(chip_button(
+            format!("studio-rcpt-{id_prefix}-{}", profile.id),
+            profile.display_name.clone(),
+            active,
+            move |_, window, cx| cb(Recipient::Saved(pid.clone()), window, cx),
+        ));
+    }
+
+    let badge_line = match status {
+        Some(Ok(snap)) => Some((snap.recipient_badge_ru(), false)),
+        Some(Err(_)) if selected.is_saved() => {
+            Some((MEDIA_PROFILE_UNAVAILABLE_RU.to_owned(), true))
+        }
+        Some(Err(msg)) => Some((msg.clone(), true)),
+        None if selected.is_saved() => Some((MEDIA_PROFILE_UNAVAILABLE_RU.to_owned(), true)),
+        None => None,
+    };
+
+    v_flex()
+        .w_full()
+        .p(px(12.))
+        .gap(px(8.))
+        .rounded(px(12.))
+        .bg(theme::bg_surface())
+        .border_1()
+        .border_color(if matches!(badge_line, Some((_, true))) {
+            theme::warning()
+        } else {
+            theme::border_subtle()
+        })
+        .child(
+            h_flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(theme::text_muted())
+                        .child(SharedString::from(label.to_owned())),
+                )
+                .child(chips),
+        )
+        .when_some(badge_line, |col, (text, is_warn)| {
+            col.child(
+                div()
+                    .w_full()
+                    .px(px(10.))
+                    .py(px(6.))
+                    .rounded(px(8.))
+                    .bg(if is_warn {
+                        theme::warning_soft()
+                    } else {
+                        theme::bg_canvas()
+                    })
+                    .border_1()
+                    .border_color(if is_warn {
+                        theme::warning()
+                    } else {
+                        theme::border_subtle()
+                    })
+                    .text_xs()
+                    .text_color(if is_warn {
+                        theme::text_primary()
+                    } else {
+                        theme::text_muted()
+                    })
+                    .child(SharedString::from(text)),
+            )
+        })
 }
 
 fn chip_button(
@@ -2111,5 +2552,42 @@ mod tests {
         let sanitized = sanitize_improved_prompt(&long);
         assert_eq!(sanitized.chars().count(), MAX_IMAGE_PROMPT_CHARS);
         assert!(!sanitized.starts_with('«'));
+    }
+
+    #[test]
+    fn studio_state_blocks_saved_recipient_without_verified_snapshot() {
+        use hubneuro_core::media::MediaKind;
+
+        let mut state = StudioState::default();
+        assert!(!state.is_endpoint_blocked(MediaKind::Image));
+        assert!(state.recipient_is_hubneuro_default(MediaKind::Image, true));
+
+        state.image_recipient = Recipient::Saved("custom".to_owned());
+        state.image_endpoint_status = None;
+        assert!(state.is_endpoint_blocked(MediaKind::Image));
+        assert!(!state.recipient_is_hubneuro_default(MediaKind::Image, true));
+        assert!(state.recipient_is_hubneuro_default(MediaKind::Speech, true));
+
+        state.image_endpoint_status = Some(Err(MEDIA_PROFILE_UNAVAILABLE_RU.to_owned()));
+        assert!(state.is_endpoint_blocked(MediaKind::Image));
+
+        state.image_endpoint_status = Some(Ok(EndpointSnapshot {
+            profile_id: "custom".to_owned(),
+            origin: "https://media.example.com:443".to_owned(),
+            base_url: "https://media.example.com/v1".to_owned(),
+            model: "img-v2".to_owned(),
+            modality: MediaKind::Image,
+            adapter_version: "openai-media-v1",
+            profile_sha256: [0u8; 32],
+        }));
+        assert!(!state.is_endpoint_blocked(MediaKind::Image));
+        assert_eq!(
+            state
+                .image_endpoint_status
+                .as_ref()
+                .and_then(|r| r.as_ref().ok())
+                .map(|s| s.recipient_badge_ru()),
+            Some("Получатель: https://media.example.com:443 · модель: img-v2".to_owned())
+        );
     }
 }

@@ -19,6 +19,140 @@ use hubneuro_core::{
 use serde_json::Value;
 use tokio::sync::mpsc;
 
+async fn authorized_stream_chat(
+    client: &GatewayClient,
+    request: &ChatRequest,
+) -> Result<
+    std::pin::Pin<
+        Box<
+            dyn futures_util::Stream<Item = Result<ChatEvent, GatewayError>> + Send,
+        >,
+    >,
+    GatewayError,
+> {
+    use hubneuro_core::context::cost::{Bucket, Count, ProtectedReason, SourceOwnerKey};
+    use hubneuro_core::gateway::{ChatAttemptEvent, next_chat_attempt_event};
+    use hubneuro_core::ledger::{Owner, Tokens, TurnBudgets};
+    use hubneuro_core::protocol::Api;
+    use hubneuro_core::protocol::request::{
+        MessageSpanSource, PrepareChatParams, authorize, build_live_stamp,
+        prepare_chat_with_sources, route_for_base_url, schemas_digest, serialize_chat_request,
+    };
+    use hubneuro_core::runtime::accounting::TurnAccounting;
+    use hubneuro_core::security::digest_bytes;
+
+    let route = route_for_base_url(client.base_url(), &request.model, Api::ChatCompletions)
+        .map_err(|e| GatewayError::Network(e.to_string()))?;
+    let sources: Vec<MessageSpanSource> = request
+        .messages
+        .iter()
+        .enumerate()
+        .map(|(idx, msg)| {
+            MessageSpanSource::plain(
+                msg.clone(),
+                SourceOwnerKey {
+                    kind: 9,
+                    scope: "test".to_owned(),
+                    id: format!("m{idx}"),
+                    revision: "1".to_owned(),
+                    occurrence: idx as u32,
+                },
+                Bucket::Request,
+                Some(ProtectedReason::RequestPayload),
+            )
+        })
+        .collect();
+    let prepared = prepare_chat_with_sources(PrepareChatParams {
+        route: route.clone(),
+        model: &request.model,
+        messages: &sources,
+        temperature: request.temperature,
+        max_tokens: request.max_tokens,
+        tools: request.tools.as_deref(),
+        draft_epoch: 1,
+        consent: digest_bytes(&[]),
+        folder_generation: 1,
+        input_count: Count::Estimate(Tokens(64)),
+        output_cap: request.max_tokens.map(|v| Tokens(u64::from(v))),
+        tariff: None,
+        quote_valid_until: Some(std::time::Instant::now() + Duration::from_secs(60)),
+    })
+    .map_err(|e| GatewayError::Network(e.to_string()))?;
+    let live_body =
+        serialize_chat_request(request).map_err(|e| GatewayError::Network(e.to_string()))?;
+    let live_schemas = schemas_digest(request.tools.as_deref())
+        .map_err(|e| GatewayError::Network(e.to_string()))?;
+    let live = build_live_stamp(
+        1,
+        &route,
+        digest_bytes(&[]),
+        live_schemas,
+        &live_body,
+        None,
+        1,
+        std::time::Instant::now(),
+    );
+    let authorized = authorize(prepared, &live).map_err(|e| GatewayError::Network(e.to_string()))?;
+    let mut accounting = TurnAccounting::new(1, std::sync::Arc::new(TurnBudgets::default()));
+    let charge = accounting
+        .next_charge_id(0)
+        .map_err(|e| GatewayError::Network(e.to_string()))?;
+    let reserved = accounting
+        .reserve(charge, Owner::Root, Tokens(512), None, None)
+        .map_err(|e| GatewayError::Network(e.to_string()))?;
+    let mut flight = accounting
+        .begin_io(reserved)
+        .map_err(|e| GatewayError::Network(e.to_string()))?;
+    let mut attempt = client.send_chat(authorized, &mut flight);
+    let first = loop {
+        match next_chat_attempt_event(&mut attempt).await {
+            Some(ChatAttemptEvent::Head(_)) => continue,
+            Some(ChatAttemptEvent::Event(ev)) => {
+                if matches!(
+                    ev,
+                    ChatEvent::RawUsage(_) | ChatEvent::Terminal(_) | ChatEvent::Progress
+                ) {
+                    continue;
+                }
+                break Some(ev);
+            }
+            Some(ChatAttemptEvent::Failure(failure)) => return Err(failure.error),
+            None => break None,
+        }
+    };
+    let mut initial = std::collections::VecDeque::new();
+    if let Some(ev) = first {
+        initial.push_back(Ok(ev));
+    }
+    Ok(Box::pin(futures_util::stream::unfold(
+        (attempt, initial, flight, accounting),
+        |(mut attempt, mut pending, flight, accounting)| async move {
+            let _ = (&flight, &accounting);
+            if let Some(item) = pending.pop_front() {
+                return Some((item, (attempt, pending, flight, accounting)));
+            }
+            loop {
+                match next_chat_attempt_event(&mut attempt).await {
+                    Some(ChatAttemptEvent::Head(_)) => {}
+                    Some(ChatAttemptEvent::Event(ev)) => {
+                        if matches!(
+                            ev,
+                            ChatEvent::RawUsage(_) | ChatEvent::Terminal(_) | ChatEvent::Progress
+                        ) {
+                            continue;
+                        }
+                        return Some((Ok(ev), (attempt, pending, flight, accounting)));
+                    }
+                    Some(ChatAttemptEvent::Failure(failure)) => {
+                        return Some((Err(failure.error), (attempt, pending, flight, accounting)));
+                    }
+                    None => return None,
+                }
+            }
+        },
+    )))
+}
+
 struct TempWorkspace {
     root: PathBuf,
     jail: WorkspaceJail,
@@ -234,7 +368,7 @@ fn snapshot_with_windows(
 #[tokio::test]
 async fn sse_emits_quota_headers_before_deltas_and_updates_snapshot_without_extra_requests() {
     let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"Привет\"}}]}\n\n\
-               data: {\"choices\":[{\"delta\":{\"content\":\" мир\"}}]}\n\n\
+               data: {\"choices\":[{\"delta\":{\"content\":\" мир\"},\"finish_reason\":\"stop\"}]}\n\n\
                data: [DONE]\n\n";
     let gateway = MockGateway::start(vec![
         MockResponse::sse(sse)
@@ -247,7 +381,7 @@ async fn sse_emits_quota_headers_before_deltas_and_updates_snapshot_without_extr
     ]);
     let client = GatewayClient::new(gateway.base_url.clone(), test_key()).unwrap();
     let request = ChatRequest::new("deepseek", vec![ChatMessage::user("hi")]);
-    let mut stream = client.stream_chat(&request).await.unwrap();
+    let mut stream = authorized_stream_chat(&client, &request).await.unwrap();
 
     let mut events = Vec::new();
     while let Some(item) = next_chat_event(&mut stream).await {
@@ -302,7 +436,7 @@ async fn rate_limited_429_preserves_all_error_codes_retry_after_and_headers() {
         ]);
         let client = GatewayClient::new(gateway.base_url.clone(), test_key()).unwrap();
         let request = ChatRequest::new("deepseek", vec![ChatMessage::user("hi")]);
-        let err = match client.stream_chat(&request).await {
+        let err = match authorized_stream_chat(&client, &request).await {
             Ok(_) => panic!("expected 429 error for code `{raw_code}`"),
             Err(err) => err,
         };
@@ -453,7 +587,7 @@ async fn folder_overview_sends_one_request_without_tools_and_sanitizes_project_m
     assert_eq!(detect_route(UserMode::Auto, prompt, true), TaskRoute::FolderOverview);
 
     let gateway = MockGateway::start(vec![MockResponse::sse(
-        "data: {\"choices\":[{\"delta\":{\"content\":\"В проекте есть Cargo.toml и папка src.\"}}]}\n\n\
+        "data: {\"choices\":[{\"delta\":{\"content\":\"В проекте есть Cargo.toml и папка src.\"},\"finish_reason\":\"stop\"}]}\n\n\
          data: [DONE]\n\n",
     )]);
     let client = GatewayClient::new(gateway.base_url.clone(), test_key()).unwrap();
@@ -661,6 +795,7 @@ fn shell_listing_and_reading_commands_are_denied_even_with_wildcard_grants() {
 fn tool_packs_are_deterministic_alphabetical_and_include_new_read_tools() {
     let packs = [
         (ToolPack::None, vec![]),
+        (ToolPack::SystemRead, vec!["system_snapshot"]),
         (ToolPack::Web, vec!["web_fetch"]),
         (
             ToolPack::ReadOnly,
@@ -684,6 +819,7 @@ fn tool_packs_are_deterministic_alphabetical_and_include_new_read_tools() {
                 "read_file",
                 "run_command",
                 "search_text",
+                "system_snapshot",
                 "web_fetch",
                 "write_file",
             ],

@@ -7,7 +7,7 @@
 
 use std::fmt;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -24,7 +24,7 @@ use tokio::task::JoinHandle;
 use url::{Host, Url};
 
 use crate::config::SecretString;
-use crate::ledger::UsageLedger;
+use crate::ledger::{Actual, ChargeId, Owner, Tokens, UsageLedger};
 use crate::quota::{QuotaHeaders, parse_quota_headers};
 use crate::tools::Cancellation;
 
@@ -36,6 +36,7 @@ pub const PROXY_HEADER_TIMEOUT_SECS: u64 = 5;
 
 const PROXY_TOKEN_BYTES: usize = 32;
 const USAGE_TAIL_BYTES: usize = 8 * 1024;
+static NEXT_PROXY_TURN: AtomicU64 = AtomicU64::new(1);
 
 /// Configuration for one per-session [`GatewayProxy`].
 #[derive(Clone)]
@@ -43,7 +44,7 @@ pub struct GatewayProxyConfig {
     pub upstream_base_url: String,
     pub api_key: SecretString,
     pub one_time_token: bool,
-    pub ledger: Option<UsageLedger>,
+    pub ledger: Option<UsageLedger<Tokens>>,
     /// Explicit escape hatch strictly for local loopback integration tests.
     pub allow_insecure_upstream_for_test: bool,
 }
@@ -138,7 +139,9 @@ struct ProxyState {
     upstream_origin: String,
     api_key: SecretString,
     client: reqwest::Client,
-    ledger: Option<UsageLedger>,
+    ledger: Option<UsageLedger<Tokens>>,
+    proxy_turn: u64,
+    next_request_seq: AtomicU64,
     observed_headers: Arc<Mutex<Vec<QuotaHeaders>>>,
     shutdown: Cancellation,
     semaphore: Arc<Semaphore>,
@@ -188,6 +191,8 @@ impl GatewayProxy {
             api_key: config.api_key,
             client,
             ledger: config.ledger,
+            proxy_turn: NEXT_PROXY_TURN.fetch_add(1, Ordering::Relaxed),
+            next_request_seq: AtomicU64::new(1),
             observed_headers: Arc::clone(&observed_headers),
             shutdown: cancellation.clone(),
             semaphore: Arc::new(Semaphore::new(PROXY_MAX_CONCURRENT)),
@@ -606,7 +611,7 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<ProxyState>) -> std
             // both observe the same remaining balance snapshot.
             let mut reserved_budget = req_max_tokens;
             if let Some(ledger) = &state.ledger {
-                let remaining = ledger.snapshot().remaining();
+                let remaining = ledger.snapshot().remaining().0;
                 if remaining <= estimated_prompt {
                     write_json_error(
                         &mut stream,
@@ -637,7 +642,9 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<ProxyState>) -> std
     let mut reservation = match (&state.ledger, route) {
         (Some(ledger), ProxyRoute::ChatCompletions) => {
             let reserve_tokens = estimated_prompt.saturating_add(req_max_tokens).max(1);
-            match ledger.reserve_parent(reserve_tokens) {
+            let seq = state.next_request_seq.fetch_add(1, Ordering::Relaxed);
+            let charge_id = ChargeId::new(state.proxy_turn, seq, 2);
+            match ledger.reserve(Owner::Root, Tokens(reserve_tokens), charge_id) {
                 Ok(res) => Some(res),
                 Err(_) => {
                     write_json_error(
@@ -664,7 +671,7 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<ProxyState>) -> std
         Ok(val) => val,
         Err(_) => {
             if let Some(res) = reservation.take() {
-                res.cancel();
+                let _ = res.cancel();
             }
             write_json_error(
                 &mut stream,
@@ -695,14 +702,14 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<ProxyState>) -> std
             .body(bytes),
         (ProxyRoute::ChatCompletions, None) => {
             if let Some(res) = reservation.take() {
-                res.cancel();
+                let _ = res.cancel();
             }
             return Ok(());
         }
     };
 
     if let Some(res) = reservation.as_mut() {
-        res.mark_sent();
+        let _ = res.mark_sent();
     }
 
     let upstream_resp = tokio::select! {
@@ -817,9 +824,13 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<ProxyState>) -> std
         stream.write_all(b"0\r\n\r\n").await?;
         stream.flush().await?;
         if let Some(res) = reservation.take() {
-            let commit_tokens = actual_total_tokens
-                .unwrap_or_else(|| estimated_prompt.saturating_add((response_bytes / 4).max(1)));
-            res.commit(commit_tokens);
+            let actual = match actual_total_tokens {
+                Some(total) => Actual::Measured(Tokens(total)),
+                None => Actual::Estimated(Tokens(
+                    estimated_prompt.saturating_add((response_bytes / 4).max(1)),
+                )),
+            };
+            let _ = res.commit(actual);
         }
     }
     Ok(())
@@ -1136,7 +1147,7 @@ mod tests {
             s2.write_all(resp2.as_bytes()).await.unwrap();
         });
 
-        let ledger = UsageLedger::new(160);
+        let ledger = UsageLedger::new(Tokens(160));
         let cancel = Cancellation::new();
         let handle = GatewayProxy::start(
             GatewayProxyConfig {
@@ -1165,7 +1176,7 @@ mod tests {
         let mut r1 = String::new();
         c1.read_to_string(&mut r1).await.unwrap();
         assert!(r1.starts_with("HTTP/1.1 200"), "{r1}");
-        assert_eq!(ledger.snapshot().spent, 0);
+        assert_eq!(ledger.snapshot().spent, Tokens(0));
 
         // 2. /v1/chat/completions commits streamed usage.total_tokens (150).
         let chat_body = r#"{"model":"demo","messages":[{"role":"user","content":"hi"}],"max_tokens":100}"#;
@@ -1183,10 +1194,9 @@ mod tests {
         c2.read_to_string(&mut r2).await.unwrap();
         assert!(r2.starts_with("HTTP/1.1 200"), "{r2}");
         let snap = ledger.snapshot();
-        assert_eq!(snap.spent + snap.overage, 150);
-        assert_eq!(snap.spent, 119);
-        assert_eq!(snap.overage, 31);
-        assert_eq!(snap.remaining(), 10);
+        assert_eq!(snap.spent, Tokens(150));
+        assert_eq!(snap.overage, Tokens(31));
+        assert_eq!(snap.remaining(), Tokens(10));
 
         // 3. Remaining is 10 (< estimated_prompt 16), so next chat returns 429 budget_exhausted.
         let mut c3 = TcpStream::connect(handle.bind_addr).await.unwrap();

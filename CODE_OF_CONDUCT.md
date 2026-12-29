@@ -18,10 +18,13 @@ We pledge to make participation in the HubNeuro Desktop community a respectful, 
 - Intentional disruption, spam, or bad-faith PRs/issues.
 - Conduct inappropriate in a professional open-source community.
 
-## Enforcement
+## Enforcement and Escalation
 
 Maintainers are responsible for clarifying and enforcing these standards and may edit, lock, or remove comments, issues, or pull requests that violate this Code of Conduct.
 
-Instances of abusive or otherwise unacceptable behavior may be reported privately to `whiteneofetch@gmail.com` or via private maintainer contact on `https://github.com/hubneuro/hubneuro-desktop`. Reports are reviewed promptly and kept confidential.
+- **Primary private reporting contact:** `whiteneofetch@gmail.com` (subject `[CoC]`).
+- **Conflict-of-interest / escalation:** if a report concerns a maintainer who monitors the primary contact, report privately via a separate maintainer on `https://github.com/hubneuro/hubneuro-desktop` (or via GitHub organization moderation / support if no uninvolved maintainer is available).
+
+Reports are reviewed promptly, handled confidentially, and never disclosed publicly without the reporter's consent (except where required by law).
 
 Adapted from the principles of the [Contributor Covenant](https://www.contributor-covenant.org/).

@@ -13,6 +13,7 @@ use crate::storage::Storage;
 use super::assets::{
     MAX_IMAGE_RESPONSE_BYTES, detect_image_mime, read_image_dimensions, save_asset_bytes,
 };
+use super::endpoint::ResolvedMediaClient;
 use super::quota::{MediaQuotaTracker, next_utc_day_start_secs};
 use super::types::{ImageSize, MediaAsset, MediaClientConfig, MediaError, MediaKind};
 
@@ -81,6 +82,51 @@ pub async fn generate_image(
         .await
 }
 
+/// Generates one image using a pre-verified [`ResolvedMediaClient`].
+///
+/// Uses a dedicated redirect-free client (DNS-pinned for saved BYOK profiles)
+/// and serializes `resolved.snapshot.model` when targeting a saved BYOK profile.
+#[allow(clippy::too_many_arguments)]
+pub async fn generate_image_for_endpoint(
+    resolved: &ResolvedMediaClient,
+    storage: &Storage,
+    media_root: &Path,
+    job_id: Option<i64>,
+    prompt: &str,
+    size: ImageSize,
+    now_secs: i64,
+) -> Result<MediaAsset, MediaError> {
+    if resolved.snapshot.modality != MediaKind::Image {
+        return Err(MediaError::InvalidInput(
+            "выбранный профиль не предназначен для генерации изображений".to_owned(),
+        ));
+    }
+    let clean_prompt = validate_image_prompt(prompt)?;
+    if !resolved.has_key() {
+        return Err(MediaError::InvalidInput(
+            "ключ доступа не указан для генерации изображений".to_owned(),
+        ));
+    }
+    let (client, parsed_base) = resolved
+        .build_http_client(Duration::from_secs(IMAGE_REQUEST_TIMEOUT_SECS))
+        .await?;
+    let endpoint = format!("{}/images/generations", parsed_base.as_str().trim_end_matches('/'));
+    generate_image_request(
+        client,
+        endpoint,
+        resolved.api_key(),
+        resolved.scope_key(),
+        resolved.serialized_model(),
+        storage,
+        media_root,
+        job_id,
+        &clean_prompt,
+        size,
+        now_secs,
+    )
+    .await
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn generate_image_for_job(
     client_cfg: &MediaClientConfig,
@@ -100,37 +146,61 @@ pub async fn generate_image_for_job(
             "ключ доступа не указан для генерации изображений".to_owned(),
         ));
     }
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(IMAGE_REQUEST_TIMEOUT_SECS))
+        .build()
+        .map_err(|err| MediaError::Network(redact_secrets(&err.to_string())))?;
+    let endpoint = format!("{api_base}/images/generations");
+    generate_image_request(
+        client,
+        endpoint,
+        &client_cfg.api_key,
+        scope,
+        None,
+        storage,
+        media_root,
+        job_id,
+        &clean_prompt,
+        size,
+        now_secs,
+    )
+    .await
+}
 
+#[allow(clippy::too_many_arguments)]
+async fn generate_image_request(
+    client: reqwest::Client,
+    endpoint: String,
+    api_key: &crate::config::SecretString,
+    scope: &str,
+    model: Option<&str>,
+    storage: &Storage,
+    media_root: &Path,
+    job_id: Option<i64>,
+    clean_prompt: &str,
+    size: ImageSize,
+    now_secs: i64,
+) -> Result<MediaAsset, MediaError> {
     let seq = IMAGE_ATTEMPT_SEQ.fetch_add(1, Ordering::Relaxed);
     let attempt_id = format!("img-{now_secs}-{}-{seq}", std::process::id());
     let reservation =
         MediaQuotaTracker::reserve_image_slot(storage, scope, job_id, &attempt_id, now_secs)?;
 
-    let client = match reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(IMAGE_REQUEST_TIMEOUT_SECS))
-        .build()
-    {
-        Ok(client) => client,
-        Err(err) => {
-            let _ = MediaQuotaTracker::mark_rejected_and_release_cooldown(
-                storage,
-                scope,
-                MediaKind::Image,
-                &reservation.attempt_id,
-                now_secs,
-            );
-            return Err(MediaError::Network(redact_secrets(&err.to_string())));
-        }
-    };
-
-    let endpoint = format!("{api_base}/images/generations");
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "prompt": clean_prompt,
         "size": size.as_api_str(),
         "n": 1,
         "response_format": "b64_json",
     });
+    if let Some(model_name) = model
+        && let Some(obj) = body.as_object_mut()
+    {
+        obj.insert(
+            "model".to_owned(),
+            serde_json::Value::String(model_name.to_owned()),
+        );
+    }
 
     if let Err(err) = MediaQuotaTracker::mark_sent(storage, &reservation.attempt_id) {
         let _ = MediaQuotaTracker::mark_rejected_and_release_cooldown(
@@ -145,10 +215,7 @@ pub async fn generate_image_for_job(
 
     let response = match client
         .post(&endpoint)
-        .header(
-            AUTHORIZATION,
-            format!("Bearer {}", client_cfg.api_key.expose_secret()),
-        )
+        .header(AUTHORIZATION, format!("Bearer {}", api_key.expose_secret()))
         .header(CONTENT_TYPE, "application/json")
         .json(&body)
         .send()

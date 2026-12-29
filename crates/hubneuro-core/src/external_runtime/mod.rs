@@ -5,11 +5,13 @@ pub mod cli;
 pub mod consent;
 pub mod manifest;
 pub mod process;
+mod write_guard;
 
 pub use acp::{
-    ACP_PROTOCOL_VERSION, AcpHostContext, AcpRuntimeAdapter, run_acp_turn, verify_handshake,
+    ACP_PROTOCOL_VERSION, AcpEngine, AcpHostContext, AcpRuntimeAdapter, run_acp_turn,
+    verify_handshake,
 };
-pub use cli::CliRuntimeAdapter;
+pub use cli::{CliRuntimeAdapter, ExternalCliEngine};
 pub use consent::{ConsentStatus, ConsentStore, RuntimeConsent, VerifiedExecutable};
 pub use manifest::{
     CapabilityEnforcement, ExternalCapabilities, GatewayMode, MANIFEST_SCHEMA_VERSION,
@@ -59,6 +61,8 @@ pub enum ExternalRuntimeError {
         code: Option<i32>,
         stderr_tail: String,
     },
+    #[error("внешний движок завершился без подтверждённого итога")]
+    PrematureEof,
     #[error("операция с внешним движком отменена")]
     Cancelled,
     #[error("превышено время ожидания внешнего движка")]
@@ -80,6 +84,7 @@ impl ExternalRuntimeError {
             Self::Protocol(_) => "protocol_error",
             Self::FrameTooLarge { .. } => "frame_too_large",
             Self::ProcessExited { .. } => "process_exited",
+            Self::PrematureEof => "premature_eof",
             Self::Cancelled => "cancelled",
             Self::Timeout => "timeout",
         }
@@ -134,6 +139,9 @@ impl ExternalRuntimeError {
                         stderr_tail.trim()
                     )
                 }
+            }
+            Self::PrematureEof => {
+                crate::runtime::PREMATURE_EOF_MESSAGE_RU.to_owned()
             }
             Self::Cancelled => "Работа внешнего движка остановлена.".to_owned(),
             Self::Timeout => "Внешний движок не ответил вовремя и был остановлен.".to_owned(),

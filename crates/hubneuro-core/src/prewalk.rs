@@ -218,7 +218,14 @@ pub fn should_use_prewalk(profile: Profile, route: TaskRoute, prompt: &str, _mod
 
 fn normalize_rel_path(path: &str) -> String {
     let slash = path.replace('\\', "/");
-    slash.trim_start_matches("./").to_owned()
+    let mut parts: Vec<String> = Vec::new();
+    for comp in std::path::Path::new(&slash).components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            other => parts.push(other.as_os_str().to_string_lossy().into_owned()),
+        }
+    }
+    parts.join("/")
 }
 
 /// Extracts unique file-like tokens mentioned in `prompt` in appearance order.

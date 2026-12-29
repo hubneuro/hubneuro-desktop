@@ -1,36 +1,43 @@
 //! Protocol-oriented ACP (JSON-RPC 2.0 over stdio) runtime adapter.
 
 use std::fs;
-use std::io::Write;
-use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use similar::TextDiff;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::agent::{
     AgentEvent, ApprovalChoice, PlanEntry, ToolExecutionStatus, TurnStopReason,
 };
 use crate::gateway::GatewayError;
+use crate::runtime::{
+    COORDINATOR_CHANNEL_CAPACITY, EngineEvent, EngineExit, RuntimeCapabilities, RuntimeEngine,
+    RuntimeId, RuntimeInput, RuntimeTurnFuture, reconcile_external_exit,
+    run_agent_future_with_bridge,
+};
 use crate::security::{
-    ApprovalDecision, CheckpointManager, PerFolderWriteLock, SessionGrants, ToolKind,
-    WorkspaceJail, evaluate_tool_policy, redact_secrets,
+    ApprovalDecision, PerFolderWriteLock, SessionGrants, ToolKind, WorkspaceJail,
+    evaluate_tool_policy, redact_secrets,
 };
 use crate::storage::Storage;
 use crate::tools::{ApprovalRequest, Cancellation};
 
 use super::ExternalRuntimeError;
 use super::consent::VerifiedExecutable;
-use super::manifest::{CapabilityEnforcement, ExternalCapabilities, RuntimeManifest, RuntimeProtocol};
+use super::manifest::{
+    CapabilityEnforcement, ExternalCapabilities, RuntimeManifest, RuntimeProtocol,
+};
 use super::process::{CANCEL_GRACE_MS, ProcessEnvConfig, SupervisedProcess};
+use super::write_guard::{
+    DEFAULT_APPROVAL_TIMEOUT, RpcId, WriteGate, WriteReject, WriteResult,
+    resolve_safe_write_target, wait_for_cancel,
+};
 
 pub const ACP_PROTOCOL_VERSION: u32 = 1;
 const MAX_HOST_READ_BYTES: usize = 1_048_576;
-const MAX_HOST_WRITE_BYTES: usize = 1_048_576;
-
-static WRITE_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+const SESSION_CANCEL_SEND_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// Host-side security dependencies optionally exposed to an ACP runtime for
 /// `HostMediated` file operations. Terminal access is always denied.
@@ -42,6 +49,7 @@ pub struct AcpHostContext<'a> {
     pub session_id: i64,
     pub capabilities: ExternalCapabilities,
     pub cancellation: Option<&'a Cancellation>,
+    pub approval_timeout: Option<Duration>,
 }
 
 /// Runs only the `initialize` handshake against a hash-verified executable and
@@ -101,6 +109,7 @@ pub struct AcpRuntimeAdapter {
     next_id: u64,
     session_id: Option<String>,
     step_counter: i64,
+    turn_counter: u64,
 }
 
 impl AcpRuntimeAdapter {
@@ -124,6 +133,7 @@ impl AcpRuntimeAdapter {
             next_id: 1,
             session_id: None,
             step_counter: 0,
+            turn_counter: 0,
         })
     }
 
@@ -186,9 +196,11 @@ impl AcpRuntimeAdapter {
         events: mpsc::Sender<AgentEvent>,
     ) -> Result<Vec<i64>, ExternalRuntimeError> {
         let mut checkpoint_ids: Vec<i64> = Vec::new();
+        let mut setup_gate = WriteGate::new();
+
         let acp_session_id = match self.session_id.clone() {
-            Some(existing) => existing,
-            None => {
+            Some(existing) if !existing.trim().is_empty() => existing,
+            _ => {
                 let id = self.alloc_id();
                 let req = json!({
                     "jsonrpc": "2.0",
@@ -201,14 +213,26 @@ impl AcpRuntimeAdapter {
                 });
                 self.send_json(&req).await?;
                 let result = self
-                    .pump_until_response(id, &host, &events, &mut checkpoint_ids, false)
+                    .pump_until_response(
+                        id,
+                        None,
+                        0,
+                        "",
+                        &mut setup_gate,
+                        &host,
+                        &events,
+                        &mut checkpoint_ids,
+                        false,
+                    )
                     .await?;
                 let sid = result
                     .get("sessionId")
                     .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
                     .ok_or_else(|| {
                         ExternalRuntimeError::Protocol(
-                            "ответ session/new не содержит sessionId".to_owned(),
+                            "ответ session/new не содержит непустой sessionId".to_owned(),
                         )
                     })?
                     .to_owned();
@@ -216,6 +240,11 @@ impl AcpRuntimeAdapter {
                 sid
             }
         };
+
+        self.turn_counter = self.turn_counter.saturating_add(1);
+        let turn_id = self.turn_counter;
+        let change_set_id = format!("acp-{}-{turn_id}", host.session_id);
+        let mut turn_gate = WriteGate::new();
 
         let prompt_id = self.alloc_id();
         let req = json!({
@@ -232,29 +261,46 @@ impl AcpRuntimeAdapter {
         self.send_json(&req).await?;
 
         match self
-            .pump_until_response(prompt_id, &host, &events, &mut checkpoint_ids, true)
+            .pump_until_response(
+                prompt_id,
+                Some(acp_session_id.as_str()),
+                turn_id,
+                &change_set_id,
+                &mut turn_gate,
+                &host,
+                &events,
+                &mut checkpoint_ids,
+                true,
+            )
             .await
         {
             Ok(result) => {
-                let stop_reason = parse_stop_reason(result.get("stopReason").and_then(Value::as_str));
-                let _ = events
-                    .send(AgentEvent::Done {
+                let stop_reason =
+                    parse_stop_reason(result.get("stopReason").and_then(Value::as_str));
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    events.send(AgentEvent::Done {
                         steps: u32::try_from(self.step_counter.max(0)).unwrap_or(u32::MAX),
                         checkpoint_ids: checkpoint_ids.clone(),
                         stop_reason,
                         assistant_message_id: None,
-                    })
-                    .await;
+                    }),
+                )
+                .await;
                 Ok(checkpoint_ids)
             }
             Err(ExternalRuntimeError::Cancelled) => {
-                let _ = events.send(AgentEvent::Cancelled).await;
+                let _ = events.try_send(AgentEvent::Cancelled);
                 Err(ExternalRuntimeError::Cancelled)
             }
             Err(err) => {
-                let _ = events
-                    .send(AgentEvent::Error(GatewayError::Network(err.user_message_ru())))
-                    .await;
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    events.send(AgentEvent::Error(GatewayError::Network(
+                        err.user_message_ru(),
+                    ))),
+                )
+                .await;
                 Err(err)
             }
         }
@@ -278,6 +324,34 @@ impl AcpRuntimeAdapter {
         let line = serde_json::to_string(value)
             .map_err(|err| ExternalRuntimeError::Protocol(err.to_string()))?;
         self.process.send_line(line).await
+    }
+
+    async fn send_json_bounded(
+        &self,
+        value: &Value,
+        timeout: Duration,
+    ) -> Result<(), ExternalRuntimeError> {
+        let line = serde_json::to_string(value)
+            .map_err(|err| ExternalRuntimeError::Protocol(err.to_string()))?;
+        self.process.send_line_with_timeout(line, timeout).await
+    }
+
+    async fn cancel_and_shutdown(&mut self, send_session_cancel: bool) -> ExternalRuntimeError {
+        if send_session_cancel && let Some(sid) = self.session_id.clone() {
+            let cancel_note = json!({
+                "jsonrpc": "2.0",
+                "method": "session/cancel",
+                "params": { "sessionId": sid }
+            });
+            let _ = self
+                .send_json_bounded(&cancel_note, SESSION_CANCEL_SEND_TIMEOUT)
+                .await;
+        }
+        let _ = self
+            .process
+            .shutdown_with_cancel(Duration::from_millis(CANCEL_GRACE_MS))
+            .await;
+        ExternalRuntimeError::Cancelled
     }
 
     async fn wait_for_response_id(
@@ -315,9 +389,14 @@ impl AcpRuntimeAdapter {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn pump_until_response(
         &mut self,
         expected_id: u64,
+        active_sid: Option<&str>,
+        turn_id: u64,
+        change_set_id: &str,
+        gate: &mut WriteGate,
         host: &AcpHostContext<'_>,
         events: &mpsc::Sender<AgentEvent>,
         checkpoint_ids: &mut Vec<i64>,
@@ -333,21 +412,7 @@ impl AcpRuntimeAdapter {
                     });
                 }
                 Err(ExternalRuntimeError::Cancelled) => {
-                    if send_session_cancel
-                        && let Some(sid) = self.session_id.as_deref()
-                    {
-                        let cancel_note = json!({
-                            "jsonrpc": "2.0",
-                            "method": "session/cancel",
-                            "params": { "sessionId": sid }
-                        });
-                        let _ = self.send_json(&cancel_note).await;
-                    }
-                    let _ = self
-                        .process
-                        .shutdown_with_cancel(Duration::from_millis(CANCEL_GRACE_MS))
-                        .await;
-                    return Err(ExternalRuntimeError::Cancelled);
+                    return Err(self.cancel_and_shutdown(send_session_cancel).await);
                 }
                 Err(err) => return Err(err),
             };
@@ -370,10 +435,34 @@ impl AcpRuntimeAdapter {
             if let Some(method) = msg.get("method").and_then(Value::as_str) {
                 let params = msg.get("params").cloned().unwrap_or(Value::Null);
                 if let Some(req_id) = msg.get("id").cloned() {
-                    self.handle_incoming_request(req_id, method, params, host, events, checkpoint_ids)
-                        .await?;
-                } else {
-                    self.handle_notification(method, params, events).await;
+                    if let Err(err) = self
+                        .handle_incoming_request(
+                            req_id,
+                            method,
+                            params,
+                            active_sid,
+                            turn_id,
+                            change_set_id,
+                            gate,
+                            host,
+                            events,
+                            checkpoint_ids,
+                        )
+                        .await
+                    {
+                        if err == ExternalRuntimeError::Cancelled {
+                            return Err(self.cancel_and_shutdown(send_session_cancel).await);
+                        }
+                        return Err(err);
+                    }
+                } else if let Err(err) = self
+                    .handle_notification(method, params, active_sid, events)
+                    .await
+                {
+                    if err == ExternalRuntimeError::Cancelled {
+                        return Err(self.cancel_and_shutdown(send_session_cancel).await);
+                    }
+                    return Err(err);
                 }
             }
         }
@@ -383,10 +472,17 @@ impl AcpRuntimeAdapter {
         &mut self,
         method: &str,
         params: Value,
+        active_sid: Option<&str>,
         events: &mpsc::Sender<AgentEvent>,
-    ) {
+    ) -> Result<(), ExternalRuntimeError> {
         if method != "session/update" {
-            return;
+            return Ok(());
+        }
+        let Some(sid) = active_sid.filter(|s| !s.is_empty()) else {
+            return Ok(());
+        };
+        if params.get("sessionId").and_then(Value::as_str) != Some(sid) {
+            return Ok(());
         }
         let update = params.get("update").unwrap_or(&params);
         let kind = update
@@ -398,8 +494,9 @@ impl AcpRuntimeAdapter {
             "agent_message_chunk" => {
                 if let Some(text) = extract_content_text(update.get("content"))
                     && !text.is_empty()
+                    && events.send(AgentEvent::TextDelta(text)).await.is_err()
                 {
-                    let _ = events.send(AgentEvent::TextDelta(text)).await;
+                    return Err(ExternalRuntimeError::Cancelled);
                 }
             }
             "plan" => {
@@ -425,7 +522,9 @@ impl AcpRuntimeAdapter {
                             .collect::<Vec<_>>()
                     })
                     .unwrap_or_default();
-                let _ = events.send(AgentEvent::PlanUpdated { entries }).await;
+                if events.send(AgentEvent::PlanUpdated { entries }).await.is_err() {
+                    return Err(ExternalRuntimeError::Cancelled);
+                }
             }
             "tool_call" => {
                 self.step_counter = self.step_counter.saturating_add(1);
@@ -447,7 +546,7 @@ impl AcpRuntimeAdapter {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_owned();
-                let _ = events
+                if events
                     .send(AgentEvent::ToolCallStarted {
                         step_id: self.step_counter,
                         call_id,
@@ -455,7 +554,11 @@ impl AcpRuntimeAdapter {
                         kind: map_tool_kind(update.get("kind").and_then(Value::as_str)),
                         target,
                     })
-                    .await;
+                    .await
+                    .is_err()
+                {
+                    return Err(ExternalRuntimeError::Cancelled);
+                }
             }
             "tool_call_update" => {
                 let status_str = update
@@ -478,11 +581,16 @@ impl AcpRuntimeAdapter {
                 let preview = update
                     .get("content")
                     .and_then(extract_content_text_opt)
-                    .or_else(|| update.get("output").and_then(Value::as_str).map(str::to_owned))
+                    .or_else(|| {
+                        update
+                            .get("output")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    })
                     .unwrap_or_default();
                 match status_str {
                     "denied" | "rejected" | "cancelled" => {
-                        let _ = events
+                        if events
                             .send(AgentEvent::ToolDenied {
                                 step_id: self.step_counter.max(1),
                                 call_id,
@@ -494,7 +602,11 @@ impl AcpRuntimeAdapter {
                                     preview
                                 },
                             })
-                            .await;
+                            .await
+                            .is_err()
+                        {
+                            return Err(ExternalRuntimeError::Cancelled);
+                        }
                     }
                     "completed" | "failed" => {
                         let status = if status_str == "completed" {
@@ -502,7 +614,7 @@ impl AcpRuntimeAdapter {
                         } else {
                             ToolExecutionStatus::Failed
                         };
-                        let _ = events
+                        if events
                             .send(AgentEvent::ToolCompleted {
                                 step_id: self.step_counter.max(1),
                                 call_id,
@@ -514,32 +626,132 @@ impl AcpRuntimeAdapter {
                                 truncated: false,
                                 diff: None,
                             })
-                            .await;
+                            .await
+                            .is_err()
+                        {
+                            return Err(ExternalRuntimeError::Cancelled);
+                        }
                     }
                     _ => {}
                 }
             }
             _ => {}
         }
+        Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn handle_incoming_request(
         &mut self,
         req_id: Value,
         method: &str,
         params: Value,
+        active_sid: Option<&str>,
+        turn_id: u64,
+        change_set_id: &str,
+        gate: &mut WriteGate,
         host: &AcpHostContext<'_>,
         events: &mpsc::Sender<AgentEvent>,
         checkpoint_ids: &mut Vec<i64>,
     ) -> Result<(), ExternalRuntimeError> {
+        let Some(sid) = active_sid.filter(|s| !s.is_empty()) else {
+            let reply = rpc_error(
+                req_id,
+                -32001,
+                "host RPC is allowed only during an active prompt",
+            );
+            return self.send_json(&reply).await;
+        };
+
+        let mut cancelled_after_reply = false;
         let reply = match method {
             "session/request_permission" => {
-                self.handle_permission_request(req_id, params, events).await
+                if !has_matching_session_id(&params, sid) {
+                    rpc_error(req_id, -32001, "missing or mismatched active sessionId")
+                } else {
+                    match RpcId::from_value(&req_id) {
+                        Err(reject) => {
+                            let (code, msg) = reject.rpc_code_and_message(gate.is_blocked());
+                            rpc_error(req_id, code, msg)
+                        }
+                        Ok(rpc_id) => {
+                            if let Err(reject) = gate.record_rpc_id(&rpc_id) {
+                                let (code, msg) = reject.rpc_code_and_message(gate.is_blocked());
+                                let reply = rpc_error(req_id, code, msg);
+                                let _ = self
+                                    .send_json_bounded(&reply, SESSION_CANCEL_SEND_TIMEOUT)
+                                    .await;
+                                if gate.seen_overflow() {
+                                    return Err(ExternalRuntimeError::Protocol(
+                                        "превышен лимит RPC-запросов за ход (256)".to_owned(),
+                                    ));
+                                }
+                                return Ok(());
+                            }
+                            let (reply, cancelled) =
+                                self.handle_permission_request(req_id, params, host, events).await;
+                            cancelled_after_reply = cancelled;
+                            reply
+                        }
+                    }
+                }
             }
-            "fs/read_text_file" => handle_host_read(&req_id, &params, host),
+            "fs/read_text_file" => {
+                if !has_matching_session_id(&params, sid) {
+                    rpc_error(req_id, -32001, "missing or mismatched active sessionId")
+                } else {
+                    match RpcId::from_value(&req_id) {
+                        Err(reject) => {
+                            let (code, msg) = reject.rpc_code_and_message(gate.is_blocked());
+                            rpc_error(req_id, code, msg)
+                        }
+                        Ok(rpc_id) => {
+                            if let Err(reject) = gate.record_rpc_id(&rpc_id) {
+                                let (code, msg) = reject.rpc_code_and_message(gate.is_blocked());
+                                let reply = rpc_error(req_id, code, msg);
+                                let _ = self
+                                    .send_json_bounded(&reply, SESSION_CANCEL_SEND_TIMEOUT)
+                                    .await;
+                                if gate.seen_overflow() {
+                                    return Err(ExternalRuntimeError::Protocol(
+                                        "превышен лимит RPC-запросов за ход (256)".to_owned(),
+                                    ));
+                                }
+                                return Ok(());
+                            }
+                            handle_host_read(&req_id, &params, host)
+                        }
+                    }
+                }
+            }
             "fs/write_text_file" => {
                 self.step_counter = self.step_counter.saturating_add(1);
-                handle_host_write(&req_id, &params, host, self.step_counter, checkpoint_ids)
+                let step_id = self.step_counter;
+                match RpcId::from_value(&req_id) {
+                    Err(reject) => {
+                        let (code, msg) = reject.rpc_code_and_message(gate.is_blocked());
+                        rpc_error(req_id, code, msg)
+                    }
+                    Ok(rpc_id) => {
+                        let (reply, cancelled) = self
+                            .handle_gated_write(
+                                req_id,
+                                rpc_id,
+                                &params,
+                                sid,
+                                turn_id,
+                                change_set_id,
+                                step_id,
+                                gate,
+                                host,
+                                events,
+                                checkpoint_ids,
+                            )
+                            .await?;
+                        cancelled_after_reply = cancelled;
+                        reply
+                    }
+                }
             }
             m if m.starts_with("terminal/") => rpc_error(
                 req_id,
@@ -548,15 +760,112 @@ impl AcpRuntimeAdapter {
             ),
             _ => rpc_error(req_id, -32601, "method not supported by host"),
         };
-        self.send_json(&reply).await
+
+        if cancelled_after_reply {
+            let _ = self
+                .send_json_bounded(&reply, SESSION_CANCEL_SEND_TIMEOUT)
+                .await;
+            return Err(ExternalRuntimeError::Cancelled);
+        }
+        self.send_json(&reply).await?;
+        if gate.seen_overflow() {
+            return Err(ExternalRuntimeError::Protocol(
+                "превышен лимит RPC-запросов за ход (256)".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_gated_write(
+        &mut self,
+        req_id: Value,
+        rpc_id: RpcId,
+        params: &Value,
+        active_sid: &str,
+        turn_id: u64,
+        change_set_id: &str,
+        step_id: i64,
+        gate: &mut WriteGate,
+        host: &AcpHostContext<'_>,
+        events: &mpsc::Sender<AgentEvent>,
+        checkpoint_ids: &mut Vec<i64>,
+    ) -> Result<(Value, bool), ExternalRuntimeError> {
+        let prepared = match gate.prepare(host, active_sid, turn_id, rpc_id, params) {
+            Ok(item) => item,
+            Err(reject) => {
+                let (code, msg) = reject.rpc_code_and_message(gate.is_blocked());
+                let reply = rpc_error(req_id, code, msg);
+                if gate.seen_overflow() {
+                    let _ = self
+                        .send_json_bounded(&reply, SESSION_CANCEL_SEND_TIMEOUT)
+                        .await;
+                    return Err(ExternalRuntimeError::Protocol(
+                        "превышен лимит RPC-запросов за ход (256)".to_owned(),
+                    ));
+                }
+                return Ok((reply, false));
+            }
+        };
+
+        if prepared.is_no_change() {
+            return Ok((rpc_result(req_id, json!({})), false));
+        }
+
+        let timeout = host.approval_timeout.unwrap_or(DEFAULT_APPROVAL_TIMEOUT);
+        let deadline = tokio::time::Instant::now() + timeout;
+        let permit = match gate
+            .approve(&prepared, step_id, events, host.cancellation, deadline)
+            .await
+        {
+            Ok(permit) => permit,
+            Err(reject) => {
+                let (code, msg) = reject.rpc_code_and_message(gate.is_blocked());
+                let cancelled = reject == WriteReject::Cancelled;
+                return Ok((rpc_error(req_id, code, msg), cancelled));
+            }
+        };
+
+        match gate.commit(host, step_id, prepared, permit, change_set_id) {
+            WriteResult::NoChange => Ok((rpc_result(req_id, json!({})), false)),
+            WriteResult::Applied { checkpoint_id } => {
+                checkpoint_ids.push(checkpoint_id);
+                Ok((rpc_result(req_id, json!({})), false))
+            }
+            WriteResult::Unconfirmed { checkpoint_id } => {
+                checkpoint_ids.push(checkpoint_id);
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    events.send(AgentEvent::WriteUnconfirmed {
+                        checkpoint_id,
+                        change_set_id: change_set_id.to_owned(),
+                    }),
+                )
+                .await;
+                Ok((
+                    rpc_error(
+                        req_id,
+                        -32009,
+                        "write completed or may have completed, but rollback checkpoint is unconfirmed; further writes are blocked",
+                    ),
+                    false,
+                ))
+            }
+            WriteResult::Rejected(reject) => {
+                let (code, msg) = reject.rpc_code_and_message(gate.is_blocked());
+                let cancelled = reject == WriteReject::Cancelled;
+                Ok((rpc_error(req_id, code, msg), cancelled))
+            }
+        }
     }
 
     async fn handle_permission_request(
         &mut self,
         req_id: Value,
         params: Value,
+        host: &AcpHostContext<'_>,
         events: &mpsc::Sender<AgentEvent>,
-    ) -> Value {
+    ) -> (Value, bool) {
         self.step_counter = self.step_counter.saturating_add(1);
         let call_id = params
             .get("toolCall")
@@ -575,60 +884,109 @@ impl AcpRuntimeAdapter {
             .and_then(|t| t.get("rawInput"))
             .map(Value::to_string)
             .unwrap_or_else(|| tool_name.clone());
+
+        let timeout = host.approval_timeout.unwrap_or(DEFAULT_APPROVAL_TIMEOUT);
+        let deadline = tokio::time::Instant::now() + timeout;
         let (tx, rx) = oneshot::channel::<ApprovalChoice>();
-        let send_res = events
-            .send(AgentEvent::ApprovalRequired {
-                step_id: self.step_counter,
-                call_id,
-                tool_name: tool_name.clone(),
-                request: ApprovalRequest {
-                    tool: "external_action",
-                    kind: ToolKind::Shell,
-                    target,
-                    preview: "Внешний движок запрашивает разрешение на действие.".to_owned(),
-                    diff: None,
-                },
-                reply: tx,
-            })
-            .await;
-        if send_res.is_err() {
-            return rpc_result(req_id, json!({ "outcome": { "outcome": "cancelled" } }));
-        }
-        let choice = rx.await.unwrap_or(ApprovalChoice::Deny);
-        let options = params.get("options").and_then(Value::as_array);
-        match choice {
-            ApprovalChoice::Deny => {
-                rpc_result(req_id, json!({ "outcome": { "outcome": "cancelled" } }))
+        let event = AgentEvent::ApprovalRequired {
+            step_id: self.step_counter,
+            call_id,
+            tool_name,
+            request: ApprovalRequest {
+                tool: "external_action",
+                kind: ToolKind::Shell,
+                target,
+                preview: "Внешний движок запрашивает разрешение на действие.".to_owned(),
+                diff: None,
+                one_shot_only: false,
+            },
+            reply: tx,
+        };
+
+        let send_res = tokio::select! {
+            biased;
+            _ = wait_for_cancel(host.cancellation) => {
+                return (cancelled_permission_result(req_id), true);
             }
+            _ = tokio::time::sleep_until(deadline) => {
+                return (cancelled_permission_result(req_id), false);
+            }
+            res = events.send(event) => res,
+        };
+        if send_res.is_err() {
+            return (cancelled_permission_result(req_id), true);
+        }
+
+        let choice_res = tokio::select! {
+            biased;
+            _ = wait_for_cancel(host.cancellation) => {
+                return (cancelled_permission_result(req_id), true);
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                return (cancelled_permission_result(req_id), false);
+            }
+            res = rx => res,
+        };
+        if host.cancellation.is_some_and(Cancellation::is_cancelled) {
+            return (cancelled_permission_result(req_id), true);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return (cancelled_permission_result(req_id), false);
+        }
+        let Ok(choice) = choice_res else {
+            return (cancelled_permission_result(req_id), true);
+        };
+
+        let options = params.get("options").and_then(Value::as_array);
+        let reply = match choice {
+            ApprovalChoice::Deny => cancelled_permission_result(req_id),
             ApprovalChoice::ApproveOnce => {
-                let option_id = select_permission_option(options, "allow_once", "allow-once")
-                    .unwrap_or_else(|| "allow_once".to_owned());
-                rpc_result(
-                    req_id,
-                    json!({ "outcome": { "outcome": "selected", "optionId": option_id } }),
-                )
+                match select_permission_option(options, "allow_once", "allow-once") {
+                    Some(option_id) => rpc_result(
+                        req_id,
+                        json!({ "outcome": { "outcome": "selected", "optionId": option_id } }),
+                    ),
+                    None => cancelled_permission_result(req_id),
+                }
             }
             ApprovalChoice::ApproveForSession => {
-                let option_id = select_permission_option(options, "allow_always", "allow-always")
-                    .or_else(|| select_permission_option(options, "allow_once", "allow-once"))
-                    .unwrap_or_else(|| "allow_always".to_owned());
-                rpc_result(
-                    req_id,
-                    json!({ "outcome": { "outcome": "selected", "optionId": option_id } }),
-                )
+                match select_permission_option(options, "allow_always", "allow-always") {
+                    Some(option_id) => rpc_result(
+                        req_id,
+                        json!({ "outcome": { "outcome": "selected", "optionId": option_id } }),
+                    ),
+                    None => cancelled_permission_result(req_id),
+                }
             }
-        }
+        };
+        (reply, false)
     }
+}
+
+fn has_matching_session_id(params: &Value, expected_sid: &str) -> bool {
+    !expected_sid.is_empty() && params.get("sessionId").and_then(Value::as_str) == Some(expected_sid)
+}
+
+fn cancelled_permission_result(req_id: Value) -> Value {
+    rpc_result(req_id, json!({ "outcome": { "outcome": "cancelled" } }))
 }
 
 fn handle_host_read(req_id: &Value, params: &Value, host: &AcpHostContext<'_>) -> Value {
     if host.capabilities.read != CapabilityEnforcement::HostMediated {
-        return rpc_error(req_id.clone(), -32601, "host-mediated fs/read_text_file is disabled");
+        return rpc_error(
+            req_id.clone(),
+            -32601,
+            "host-mediated fs/read_text_file is disabled",
+        );
     }
     let Some(jail) = host.jail else {
         return rpc_error(req_id.clone(), -32000, "workspace jail is unavailable");
     };
-    let Some(path) = params.get("path").and_then(Value::as_str) else {
+    let Some(path) = params
+        .get("path")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
         return rpc_error(req_id.clone(), -32602, "missing path parameter");
     };
     let empty_grants = SessionGrants::new();
@@ -637,20 +995,17 @@ fn handle_host_read(req_id: &Value, params: &Value, host: &AcpHostContext<'_>) -
     {
         return rpc_error(req_id.clone(), -32001, &reason);
     }
-    let resolved = match jail.resolve(path) {
-        Ok(p) => p,
+    let (resolved, _, rel_str) = match resolve_safe_write_target(jail, path) {
+        Ok(parts) => parts,
         Err(_) => return rpc_error(req_id.clone(), -32001, "access denied outside workspace"),
     };
-    if let Ok(rel) = resolved.strip_prefix(jail.root()) {
-        let rel_str = rel.to_string_lossy().replace('\\', "/");
-        if let ApprovalDecision::Deny(reason) =
-            evaluate_tool_policy(ToolKind::Read, &rel_str, &empty_grants)
-        {
-            return rpc_error(req_id.clone(), -32001, &reason);
-        }
+    if let ApprovalDecision::Deny(reason) =
+        evaluate_tool_policy(ToolKind::Read, &rel_str, &empty_grants)
+    {
+        return rpc_error(req_id.clone(), -32001, &reason);
     }
-    let meta = match fs::metadata(&resolved) {
-        Ok(m) if m.is_file() => m,
+    let meta = match fs::symlink_metadata(&resolved) {
+        Ok(m) if !m.file_type().is_symlink() && m.is_file() => m,
         _ => return rpc_error(req_id.clone(), -32002, "file not found or not a regular file"),
     };
     if meta.len() > MAX_HOST_READ_BYTES as u64 {
@@ -660,112 +1015,6 @@ fn handle_host_read(req_id: &Value, params: &Value, host: &AcpHostContext<'_>) -
         Ok(content) => rpc_result(req_id.clone(), json!({ "content": redact_secrets(&content) })),
         Err(_) => rpc_error(req_id.clone(), -32004, "failed to read UTF-8 file"),
     }
-}
-
-fn handle_host_write(
-    req_id: &Value,
-    params: &Value,
-    host: &AcpHostContext<'_>,
-    step_id: i64,
-    checkpoint_ids: &mut Vec<i64>,
-) -> Value {
-    if host.capabilities.write != CapabilityEnforcement::HostMediated {
-        return rpc_error(req_id.clone(), -32601, "host-mediated fs/write_text_file is disabled");
-    }
-    let (Some(jail), Some(storage), Some(write_lock), Some(lock_dir)) =
-        (host.jail, host.storage, host.write_lock, host.lock_dir)
-    else {
-        return rpc_error(req_id.clone(), -32000, "host write guards are unavailable");
-    };
-    let (Some(path), Some(content)) = (
-        params.get("path").and_then(Value::as_str),
-        params.get("content").and_then(Value::as_str),
-    ) else {
-        return rpc_error(req_id.clone(), -32602, "missing path or content parameter");
-    };
-    if content.len() > MAX_HOST_WRITE_BYTES {
-        return rpc_error(req_id.clone(), -32003, "content exceeds 1 MiB host write limit");
-    }
-    let empty_grants = SessionGrants::new();
-    if let ApprovalDecision::Deny(reason) =
-        evaluate_tool_policy(ToolKind::Write, path, &empty_grants)
-    {
-        return rpc_error(req_id.clone(), -32001, &reason);
-    }
-    let _lease = match write_lock.try_acquire(jail, lock_dir) {
-        Ok(lease) => lease,
-        Err(_) => return rpc_error(req_id.clone(), -32005, "workspace is locked by another write"),
-    };
-    let resolved = match jail.resolve(path) {
-        Ok(p) => p,
-        Err(_) => return rpc_error(req_id.clone(), -32001, "access denied outside workspace"),
-    };
-    if let Ok(rel) = resolved.strip_prefix(jail.root()) {
-        let rel_str = rel.to_string_lossy().replace('\\', "/");
-        if let ApprovalDecision::Deny(reason) =
-            evaluate_tool_policy(ToolKind::Write, &rel_str, &empty_grants)
-        {
-            return rpc_error(req_id.clone(), -32001, &reason);
-        }
-    }
-    let prior_text = fs::read_to_string(&resolved).unwrap_or_default();
-    let checkpoint_id = match CheckpointManager::snapshot_before_write(
-        storage,
-        jail,
-        host.session_id,
-        step_id,
-        format!("ACP write: {path}"),
-        [path],
-    ) {
-        Ok(id) => id,
-        Err(_) => return rpc_error(req_id.clone(), -32006, "failed to create checkpoint"),
-    };
-    if let Some(parent) = resolved.parent()
-        && let Err(_) = fs::create_dir_all(parent)
-    {
-        return rpc_error(req_id.clone(), -32007, "failed to create parent directory");
-    }
-    let seq = WRITE_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = resolved.with_file_name(format!(
-        ".hubneuro-acp-{}-{seq}.tmp",
-        std::process::id()
-    ));
-    let write_res = (|| -> std::io::Result<()> {
-        let mut file = fs::File::create(&tmp_path)?;
-        file.write_all(content.as_bytes())?;
-        file.sync_all()?;
-        fs::rename(&tmp_path, &resolved)?;
-        Ok(())
-    })();
-    if write_res.is_err() {
-        let _ = fs::remove_file(&tmp_path);
-        return rpc_error(req_id.clone(), -32008, "failed to write file");
-    }
-    let (added, removed) = count_changed_lines(&prior_text, content);
-    let _ = CheckpointManager::record_after_write(
-        storage,
-        jail,
-        checkpoint_id,
-        path,
-        added,
-        removed,
-    );
-    checkpoint_ids.push(checkpoint_id);
-    rpc_result(req_id.clone(), json!({}))
-}
-
-fn count_changed_lines(old: &str, new: &str) -> (u32, u32) {
-    let diff = TextDiff::from_lines(old, new);
-    let mut added = 0u32;
-    let mut removed = 0u32;
-    for change in diff.iter_all_changes() {
-        match change.tag() {
-            similar::ChangeTag::Insert => added = added.saturating_add(1),
-            similar::ChangeTag::Delete => removed = removed.saturating_add(1),
-            similar::ChangeTag::Equal => {}
-        }
-    }
-    (added, removed)
 }
 
 fn extract_rpc_result(msg: Value) -> Result<Value, ExternalRuntimeError> {
@@ -807,7 +1056,11 @@ fn select_permission_option(
     for item in items {
         let kind = item.get("kind").and_then(Value::as_str).unwrap_or("");
         if (kind == kind_snake || kind == kind_kebab)
-            && let Some(id) = item.get("optionId").and_then(Value::as_str)
+            && let Some(id) = item
+                .get("optionId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
         {
             return Some(id.to_owned());
         }
@@ -831,7 +1084,11 @@ fn extract_content_text_opt(value: &Value) -> Option<String> {
         for item in arr {
             if let Some(s) = item.get("text").and_then(Value::as_str) {
                 out.push_str(s);
-            } else if let Some(s) = item.get("content").and_then(|c| c.get("text")).and_then(Value::as_str) {
+            } else if let Some(s) = item
+                .get("content")
+                .and_then(|c| c.get("text"))
+                .and_then(Value::as_str)
+            {
                 out.push_str(s);
             }
         }
@@ -857,5 +1114,89 @@ fn parse_stop_reason(raw: Option<&str>) -> TurnStopReason {
         Some("max_tokens") => TurnStopReason::BudgetReached,
         Some("max_turn_requests") => TurnStopReason::MaxSteps,
         Some(other) => TurnStopReason::Other(other.to_owned()),
+    }
+}
+
+/// [`RuntimeEngine`] wrapper driving [`run_acp_turn`] through the shared coordinator.
+pub struct AcpEngine {
+    verified: Mutex<Option<VerifiedExecutable>>,
+    manifest: RuntimeManifest,
+    cwd: PathBuf,
+    env_cfg: ProcessEnvConfig,
+    uses_proxy: bool,
+    approval_timeout: Option<Duration>,
+}
+
+impl AcpEngine {
+    pub fn new(
+        verified: VerifiedExecutable,
+        manifest: RuntimeManifest,
+        cwd: PathBuf,
+        env_cfg: ProcessEnvConfig,
+        uses_proxy: bool,
+        approval_timeout: Option<Duration>,
+    ) -> Self {
+        Self {
+            verified: Mutex::new(Some(verified)),
+            manifest,
+            cwd,
+            env_cfg,
+            uses_proxy,
+            approval_timeout,
+        }
+    }
+}
+
+impl RuntimeEngine for AcpEngine {
+    fn id(&self) -> RuntimeId {
+        RuntimeId::Acp
+    }
+
+    fn capabilities(&self) -> RuntimeCapabilities {
+        RuntimeCapabilities::acp(&self.manifest.capabilities, self.uses_proxy)
+    }
+
+    fn run_turn<'a>(
+        &'a self,
+        input: RuntimeInput<'a>,
+        tx: mpsc::Sender<EngineEvent>,
+    ) -> RuntimeTurnFuture<'a> {
+        Box::pin(async move {
+            let verified = match self
+                .verified
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take()
+            {
+                Some(v) => v,
+                None => {
+                    return EngineExit::setup_failed(
+                        "Исполняемый файл уже был использован для другого запуска.",
+                    );
+                }
+            };
+            let lock_dir = PerFolderWriteLock::effective_lock_dir();
+            let host = AcpHostContext {
+                jail: input.ctx.jail,
+                storage: Some(input.ctx.storage),
+                write_lock: Some(PerFolderWriteLock::shared()),
+                lock_dir: Some(lock_dir.as_path()),
+                session_id: input.ctx.session_id,
+                capabilities: self.manifest.capabilities,
+                cancellation: input.ctx.cancellation.as_ref(),
+                approval_timeout: self.approval_timeout,
+            };
+            let (agent_tx, agent_rx) = mpsc::channel::<AgentEvent>(COORDINATOR_CHANNEL_CAPACITY);
+            let turn_fut = run_acp_turn(
+                verified,
+                &self.manifest,
+                &self.cwd,
+                &self.env_cfg,
+                input.prompt,
+                host,
+                agent_tx,
+            );
+            run_agent_future_with_bridge(turn_fut, agent_rx, tx, reconcile_external_exit).await
+        })
     }
 }

@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use hubneuro_core::{
     AgentContext, AgentEvent, CSV_MAX_SAMPLE_ROWS, CompletionStatus, CsvColumnKind,
     GatewayClient, GatewayError, LiveQuotaSnapshot, MAX_INJECTED_MEMORIES, MapLimits, MemoryKind,
-    MemoryOrigin, MicroCredits, MicroUsd, Profile, QuotaZone, SCHEMA_VERSION,
+    MemoryOrigin, MicroCredits, MicroUsd, Owner, Profile, QuotaZone, SCHEMA_VERSION,
     SessionGrants, Storage, TaskPhase, TokenBudget, Tokens, ToolContext, ToolName, ToolOutcome,
     ToolPack, TurnOptions, UsageLedger, UserMode, WorkspaceJail, add_memory_entry,
     analyze_csv_bytes, build_project_map, estimate_deepseek_cost_micro_credits,
@@ -173,7 +173,8 @@ async fn read_http_body(socket: &mut tokio::net::TcpStream) -> String {
 fn sse_content(text: &str) -> String {
     let payload = json!({
         "choices": [{
-            "delta": { "content": text }
+            "delta": { "content": text },
+            "finish_reason": "stop"
         }]
     });
     format!("data: {payload}\n\ndata: [DONE]\n\n")
@@ -192,7 +193,8 @@ fn sse_tool_call_with_usage(id: &str, name: &str, args: &str, total_tokens: u32)
                         "arguments": args
                     }
                 }]
-            }
+            },
+            "finish_reason": "tool_calls"
         }],
         "usage": {
             "prompt_tokens": total_tokens.saturating_sub(20),
@@ -430,25 +432,33 @@ fn ledger_typed_units_deepseek_pricing_and_explicit_overage() {
     let usd = MicroUsd(1_500_000);
     assert_eq!(usd.0, 1_500_000);
 
-    let ledger = UsageLedger::new(1_000);
-    let mut parent = ledger.reserve_parent(600).expect("reserve parent");
-    parent.mark_sent();
-    parent.commit(750);
+    let ledger = UsageLedger::new(Tokens(1_000));
+    let mut parent = ledger
+        .reserve(Owner::Root, Tokens(600), hubneuro_core::ChargeId::new(1, 1, 0))
+        .expect("reserve parent");
+    parent.mark_sent().expect("mark_sent");
+    parent
+        .commit(hubneuro_core::Actual::Measured(Tokens(750)))
+        .expect("commit");
     let snap = ledger.snapshot();
-    assert_eq!(snap.spent, 600);
-    assert_eq!(snap.reserved, 0);
-    assert_eq!(snap.overage, 150);
-    assert!(snap.spent + snap.reserved <= snap.limit);
+    assert_eq!(snap.spent, Tokens(750));
+    assert_eq!(snap.reserved, Tokens(0));
+    assert_eq!(snap.overage, Tokens(150));
+    assert_eq!(snap.remaining(), Tokens(250));
 
-    let mut child = ledger.reserve_child(200).expect("reserve child");
-    child.mark_sent();
-    child.commit(260);
+    let mut child = ledger
+        .reserve(Owner::Child, Tokens(200), hubneuro_core::ChargeId::new(1, 2, 1))
+        .expect("reserve child");
+    child.mark_sent().expect("mark_sent");
+    child
+        .commit(hubneuro_core::Actual::Measured(Tokens(260)))
+        .expect("commit");
     let snap2 = ledger.snapshot();
-    assert_eq!(snap2.child_spent, 200);
-    assert_eq!(snap2.child_reserved, 0);
-    assert_eq!(snap2.overage, 210);
-    assert!(snap2.spent + snap2.reserved <= snap2.limit);
-    assert!(snap2.child_spent + snap2.child_reserved <= snap2.child_limit());
+    assert_eq!(snap2.child_spent, Tokens(260));
+    assert_eq!(snap2.child_reserved, Tokens(0));
+    assert_eq!(snap2.overage, Tokens(210));
+    assert!(snap2.is_over_limit());
+    assert_eq!(snap2.remaining(), Tokens(0));
 }
 
 #[tokio::test]
@@ -577,6 +587,7 @@ async fn pinned_convention_injects_without_keyword_overlap_preserving_system_pre
     assert_eq!(selected.len(), MAX_INJECTED_MEMORIES);
 }
 
+#[cfg(not(windows))]
 #[tokio::test]
 async fn sqlite_v8_migrates_to_v9_and_project_rules_require_matching_consent_hash() {
     let dir = TempDir::new("consent");
@@ -716,6 +727,64 @@ async fn sqlite_v8_migrates_to_v9_and_project_rules_require_matching_consent_has
     );
 }
 
+#[cfg(windows)]
+#[test]
+fn sqlite_v8_migrates_to_v9_and_project_rules_fail_closed_on_windows() {
+    let dir = TempDir::new("consent-win");
+    let db_path = dir.path.join("state.sqlite3");
+    seed_v8_database(&db_path);
+
+    let storage = Storage::open(&db_path).expect("migrate v8 -> v9");
+    assert_eq!(SCHEMA_VERSION, 9);
+    assert_eq!(storage.schema_version().expect("version"), 9);
+    assert!(storage.quick_check().expect("quick_check"));
+
+    let ws_dir = dir.path.join("workspace");
+    fs::create_dir_all(&ws_dir).expect("create ws");
+    let rules_v1 = "MARKER_RULE_Z9X: всегда отвечай кратко.\n";
+    let rules_path = ws_dir.join(".hubneuro").join("rules.md");
+    fs::create_dir_all(rules_path.parent().expect("parent")).expect("mkdir .hubneuro");
+    fs::write(&rules_path, rules_v1).expect("write rules v1");
+
+    let jail = WorkspaceJail::new(&ws_dir).expect("jail");
+    let folder = normalize_folder_id(jail.root());
+    let sid = storage
+        .create_session("r-win", &ws_dir.to_string_lossy(), "code", "deepseek")
+        .expect("session");
+    let hash_v1 = sha256_hex(rules_v1.as_bytes());
+    storage
+        .grant_project_skill_consent(&folder, "rules.md", &hash_v1)
+        .expect("grant consent");
+    let grants = SessionGrants::new();
+    let inv = hubneuro_core::collect_context_with_options(
+        &storage,
+        Some(&jail),
+        None,
+        sid,
+        Profile::Code,
+        hubneuro_core::TaskRoute::CodeEdit,
+        "Привет",
+        false,
+        false,
+        &hubneuro_skills::Pick::Auto,
+        &std::collections::BTreeSet::new(),
+        &grants,
+        1,
+    )
+    .expect("collect fail-closed inventory");
+    assert_eq!(inv.approved_count, 0);
+    assert!(inv.approved_payloads.is_empty());
+    assert!(inv.rejected_count >= 1);
+    assert!(
+        inv.items.iter().any(|item| item
+            .findings
+            .iter()
+            .any(|finding| finding.rule == "unsupported_guarantee")),
+        "Windows must report unsupported pinned reader: {:?}",
+        inv.items
+    );
+}
+
 #[tokio::test]
 async fn forced_skill_id_overrides_matching_and_mid_turn_quota_headers_tighten_limits() {
     let dir = TempDir::new("skill-quota");
@@ -788,9 +857,11 @@ async fn forced_skill_id_overrides_matching_and_mid_turn_quota_headers_tighten_l
 
     let reqs = gateway.finish().await;
     assert_eq!(reqs.len(), 2);
+    let req0_text = request_all_messages_text(&reqs[0]);
     assert!(
-        request_all_messages_text(&reqs[0]).contains("(`sql-databases`)"),
-        "forced_skill_id must inject sql-databases even without SQL triggers"
+        req0_text.contains("\"kind\":\"context_data\"")
+            && req0_text.contains("\"id\":\"sql-databases\""),
+        "forced_skill_id must inject sql-databases into context_data even without SQL triggers"
     );
     let step2_max = parse_request_json(&reqs[1])["max_tokens"]
         .as_u64()

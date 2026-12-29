@@ -102,6 +102,11 @@ pub fn validate_media_profile_url(
 ) -> Result<(Url, String), MediaError> {
     let parsed = Url::parse(raw_url.trim())
         .map_err(|err| MediaError::InvalidInput(format!("некорректный URL профиля: {err}")))?;
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(MediaError::InvalidInput(
+            "адрес медиа-сервера не должен содержать query-параметры или фрагмент #".to_owned(),
+        ));
+    }
     let origin = canonical_origin_with_options(&parsed, allow_insecure_for_test)?;
     Ok((parsed, origin))
 }
@@ -214,6 +219,11 @@ impl MediaProfileStore {
         allow_insecure_for_test: bool,
         allow_plaintext_fallback: bool,
     ) -> Result<MediaEndpointProfile, MediaError> {
+        if allow_plaintext_fallback {
+            return Err(MediaError::Storage(
+                "BYOK медиа-профили сохраняют ключ только в защищённом хранилище ОС".to_owned(),
+            ));
+        }
         if !is_valid_runtime_id(id) {
             return Err(MediaError::InvalidInput(
                 "id медиа-профиля должен содержать только a-z, 0-9, _ или - (1..64)".to_owned(),
@@ -250,7 +260,7 @@ impl MediaProfileStore {
             && !secret.is_empty()
         {
             secrets
-                .set_with_consent(&keychain_account, secret, allow_plaintext_fallback)
+                .set_with_consent(&keychain_account, secret, false)
                 .map_err(|err| MediaError::Storage(err.to_string()))?;
         }
 
@@ -397,7 +407,35 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::secrets::FallbackFileStore;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use crate::secrets::{FallbackFileStore, SecretError, SecretStorageKind};
+
+    #[derive(Default)]
+    struct MockOsStore(Mutex<HashMap<String, SecretString>>);
+
+    impl SecretStore for MockOsStore {
+        fn get(&self, account: &str) -> Result<Option<SecretString>, SecretError> {
+            Ok(self.0.lock().unwrap().get(account).cloned())
+        }
+        fn set(&self, account: &str, secret: &SecretString) -> Result<(), SecretError> {
+            self.0.lock().unwrap().insert(account.to_owned(), secret.clone());
+            Ok(())
+        }
+        fn delete(&self, account: &str) -> Result<(), SecretError> {
+            self.0.lock().unwrap().remove(account);
+            Ok(())
+        }
+        fn set_with_consent(
+            &self,
+            account: &str,
+            secret: &SecretString,
+            _allow: bool,
+        ) -> Result<SecretStorageKind, SecretError> {
+            self.set(account, secret)?;
+            Ok(SecretStorageKind::OsKeychain)
+        }
+    }
 
     #[test]
     fn canonical_origin_and_origin_change_invalidate_key_binding() {
@@ -414,13 +452,14 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let profiles_path = dir.join("media_profiles.json");
-        let secrets = FallbackFileStore::new(dir.join("secrets.json"));
+        let fb_secrets = FallbackFileStore::new(dir.join("secrets.json"));
+        let secrets = MockOsStore::default();
 
-        // Plaintext fallback store must reject writes without explicit consent.
+        // Plaintext fallback store must be rejected even if allow_plaintext_fallback is true.
         assert!(
             MediaProfileStore::upsert_profile(
                 &profiles_path,
-                &secrets,
+                &fb_secrets,
                 "my-server",
                 "My Server",
                 "https://one.example.com/v1",
@@ -431,8 +470,24 @@ mod tests {
             )
             .is_err()
         );
+        assert!(
+            MediaProfileStore::upsert_profile_with_consent(
+                &profiles_path,
+                &fb_secrets,
+                "my-server",
+                "My Server",
+                "https://one.example.com/v1",
+                "img-model",
+                vec![MediaKind::Image],
+                Some(&SecretString::new("first-secret")),
+                false,
+                true,
+            )
+            .is_err()
+        );
+        assert!(!dir.join("secrets.json").exists());
 
-        let first = MediaProfileStore::upsert_profile_with_consent(
+        let first = MediaProfileStore::upsert_profile(
             &profiles_path,
             &secrets,
             "my-server",
@@ -442,7 +497,6 @@ mod tests {
             vec![MediaKind::Image],
             Some(&SecretString::new("first-secret")),
             false,
-            true,
         )
         .unwrap();
         assert_eq!(
